@@ -1,0 +1,1078 @@
+// Sia's brain, running on the server. It owns all state (persisted to
+// data/sia.json), runs jobs, places real Agni calls, sends and receives real
+// WhatsApp messages via WhatsAppX, and streams every change to open browsers.
+// When an integration isn't configured, the same flows run as simulations.
+
+import fs from "node:fs";
+import path from "node:path";
+import Anthropic from "@anthropic-ai/sdk";
+import { createStore } from "zustand/vanilla";
+import { buildDemo, contacts as seedContacts, defaultSettings } from "@/lib/demo-data";
+import type {
+  Activity, Approval, Autonomy, Call, CallStatus, Contact, Effect, Integrations, Job, Meeting, Message,
+  Settings, Task, TaskStatus, Thread, Toast, TranscriptLine,
+} from "@/lib/types";
+import { at, dayLabel, OWNER, time, uid } from "@/lib/utils";
+import { agniConfig, agniReady, routeTo, samePhone, testPhone, toE164, waxReady } from "./config";
+import * as agni from "./agni";
+import * as wax from "./whatsappx";
+
+export type JobKind = "schedule" | "follow_up" | "reminder";
+
+export interface Data {
+  contacts: Contact[];
+  threads: Thread[];
+  messages: Message[];
+  calls: Call[];
+  meetings: Meeting[];
+  approvals: Approval[];
+  tasks: Task[];
+  activity: Activity[];
+  jobs: Job[];
+  settings: Settings;
+  scenarioIdx: number;
+  lastRoutedContactId?: string; // test mode: whose conversation the test phone stands in for
+  seenWa: string[]; // dedupe of inbound WhatsApp message ids
+}
+
+export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId"> & { integrations: Integrations };
+export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: Toast };
+
+const DATA_DIR = path.join(process.cwd(), "data");
+const DATA_FILE = path.join(DATA_DIR, "sia.json");
+
+function seed(): Data {
+  return {
+    contacts: seedContacts.map((c) => ({ ...c, demo: true })),
+    ...buildDemo(),
+    settings: defaultSettings,
+    scenarioIdx: 0,
+    seenWa: [],
+  };
+}
+
+function load(): Data {
+  try {
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) as Data;
+    // nothing survives a restart mid-flight: settle running jobs / calls
+    return {
+      ...seed(),
+      ...d,
+      settings: { ...defaultSettings, ...d.settings, availability: { ...defaultSettings.availability, ...d.settings?.availability } },
+      seenWa: d.seenWa ?? [],
+      jobs: d.jobs.map((j) => (j.status === "running" ? { ...j, status: "done", steps: j.steps.map((x) => ({ ...x, status: "done" })) } : j)),
+      calls: d.calls.map((c) =>
+        c.status === "completed" || c.status === "no_answer" ? c : c.live && c.sessionId ? c : { ...c, status: "no_answer", outcome: "Interrupted" },
+      ),
+      threads: d.threads.map((t) => ({ ...t, typing: false })),
+    };
+  } catch {
+    return seed();
+  }
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+function createEngine() {
+  const store = createStore<Data>()(() => load());
+  const get = store.getState;
+  const set = (p: Partial<Data> | ((s: Data) => Partial<Data>)) => store.setState(p);
+
+  const listeners = new Set<(e: Event) => void>();
+  const wa: { connected: boolean; error?: string } = { connected: false };
+  let stopWa: (() => void) | null = null;
+
+  // ---------- persistence + broadcast ----------
+  let saveT: ReturnType<typeof setTimeout> | null = null;
+  let pushT: ReturnType<typeof setTimeout> | null = null;
+  const integrations = (): Integrations => {
+    const a = agniReady();
+    const w = waxReady();
+    const c = agniConfig();
+    return {
+      agni: { ready: a.ok, reason: a.reason, from: c.from, agentId: c.agentId },
+      whatsapp: { ready: w.ok, reason: w.reason, connected: wa.connected, error: wa.error },
+      testPhone: testPhone(),
+      llm: Boolean(process.env.ANTHROPIC_API_KEY),
+    };
+  };
+  const snapshot = (): Snapshot => {
+    const { seenWa: _s, lastRoutedContactId: _l, ...rest } = get();
+    void _s;
+    void _l;
+    return { ...rest, integrations: integrations() };
+  };
+  const emit = (e: Event) => listeners.forEach((l) => l(e));
+  const schedulePush = () => {
+    if (pushT) return;
+    pushT = setTimeout(() => {
+      pushT = null;
+      emit({ type: "state", data: snapshot() });
+    }, 80);
+  };
+  store.subscribe(() => {
+    schedulePush();
+    if (saveT) clearTimeout(saveT);
+    saveT = setTimeout(() => {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = DATA_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(get()));
+      fs.renameSync(tmp, DATA_FILE);
+    }, 300);
+  });
+
+  const toast = (t: Omit<Toast, "id">) => emit({ type: "toast", toast: { ...t, id: uid("toast") } });
+
+  // ---------- helpers ----------
+  const contact = (id: string) => get().contacts.find((c) => c.id === id)!;
+  const first = (id: string) => contact(id).name.split(" ")[0];
+  const isHinglish = (cid: string) => contact(cid).language !== "English";
+  const threadFor = (contactId: string): Thread => {
+    let t = get().threads.find((x) => x.contactId === contactId);
+    if (!t) {
+      t = { id: `t_${contactId}`, contactId, summary: "", ownerTookOver: false, unread: 0 };
+      set((s) => ({ threads: [t!, ...s.threads] }));
+    }
+    return t;
+  };
+  const log = (a: Omit<Activity, "id" | "at">) =>
+    set((s) => ({ activity: [{ id: uid("ac"), at: new Date().toISOString(), ...a }, ...s.activity].slice(0, 400) }));
+  const pushMsg = (threadId: string, from: Message["from"], text: string, note?: string): string => {
+    const id = uid("msg");
+    set((s) => ({
+      messages: [...s.messages, { id, threadId, from, text, at: new Date().toISOString(), note }],
+      threads: s.threads.map((t) => (t.id === threadId ? { ...t, typing: false, unread: from === "contact" ? t.unread + 1 : t.unread } : t)),
+    }));
+    return id;
+  };
+  const patchMsg = (id: string, p: Partial<Message>) => set((s) => ({ messages: s.messages.map((m) => (m.id === id ? { ...m, ...p } : m)) }));
+  const setTyping = (threadId: string, typing: boolean) =>
+    set((s) => ({ threads: s.threads.map((t) => (t.id === threadId ? { ...t, typing } : t)) }));
+  const setSummary = (contactId: string, summary: string) =>
+    set((s) => ({ threads: s.threads.map((t) => (t.contactId === contactId ? { ...t, summary } : t)) }));
+
+  const liveWa = () => get().settings.live && waxReady().ok;
+
+  /** Delivers a text to the contact over real WhatsApp (when live). Updates the message's delivery state. */
+  const deliver = async (msgId: string, contactId: string, text: string) => {
+    if (!liveWa()) return;
+    const c = contact(contactId);
+    const r = routeTo(c);
+    if (!r.to) {
+      patchMsg(msgId, { delivery: "failed", note: `Not sent on WhatsApp: ${r.reason}` });
+      return;
+    }
+    try {
+      await wax.sendText(r.to, r.redirected ? `🧪 [to ${c.name}] ${text}` : text, c.name);
+      if (r.redirected) set({ lastRoutedContactId: contactId });
+      patchMsg(msgId, { delivery: "sent" });
+    } catch (e) {
+      patchMsg(msgId, { delivery: "failed", note: "WhatsApp send failed" });
+      toast({ title: "WhatsApp send failed", body: e instanceof Error ? e.message.slice(0, 140) : String(e), tone: "info" });
+    }
+  };
+
+  const siaSays = async (contactId: string, text: string, note?: string, opts: { simulated?: boolean } = {}) => {
+    const t = threadFor(contactId);
+    setTyping(t.id, true);
+    await wait(1400);
+    const id = pushMsg(t.id, "sia", text, note);
+    if (!opts.simulated) await deliver(id, contactId, text);
+  };
+
+  const addTask = (t: Partial<Task> & { title: string }) =>
+    set((s) => ({ tasks: [{ id: uid("tk"), status: "todo", source: "owner", priority: "med", assignee: "me", ...t }, ...s.tasks] }));
+
+  const applyEffects = (effects: Effect[] = [], contactId?: string) => {
+    for (const e of effects) {
+      if (e.type === "meeting_update") {
+        set((s) => ({
+          meetings: s.meetings.map((m) =>
+            m.id === e.meetingId ? { ...m, start: e.start, end: e.end, location: e.location ?? m.location, status: e.status ?? m.status } : m,
+          ),
+        }));
+        log({ kind: "meeting", text: `Moved meeting to ${dayLabel(e.start)}, ${time(e.start)}`, contactId, href: "/meetings" });
+      } else if (e.type === "meeting_cancel") {
+        set((s) => ({ meetings: s.meetings.map((m) => (m.id === e.meetingId ? { ...m, status: "cancelled" } : m)) }));
+      } else if (e.type === "meeting_create") {
+        set((s) => ({ meetings: [...s.meetings, { ...e.meeting, id: uid("m") }] }));
+        log({ kind: "meeting", text: `Booked “${e.meeting.title}” — ${dayLabel(e.meeting.start)}, ${time(e.meeting.start)}`, contactId, href: "/meetings" });
+      } else if (e.type === "task_create") {
+        addTask({ title: e.title, contactId: e.contactId ?? contactId, due: e.due, source: "sia", assignee: "me" });
+      }
+    }
+  };
+
+  /**
+   * Free slots inside the owner's availability (Settings → Availability):
+   * working days + time windows, no clash with meetings (plus buffer), and
+   * at least minNoticeHours from now. Returns up to `count` slots on different days.
+   */
+  const freeSlots = (count: number): { start: string; end: string }[] => {
+    const av = get().settings.availability;
+    const len = Math.max(15, av.meetingMins) * 60_000;
+    const buf = Math.max(0, av.bufferMins) * 60_000;
+    const earliest = Date.now() + Math.max(0, av.minNoticeHours) * 3600_000;
+    const hm = (v: string) => v.split(":").map(Number) as [number, number];
+    const out: { start: string; end: string }[] = [];
+    const usedDays = new Set<string>();
+    for (let d = 0; d < 21 && out.length < count; d++) {
+      const day = new Date(at(d, 12));
+      if (!av.days.includes(day.getDay())) continue;
+      if (usedDays.has(day.toDateString())) continue;
+      for (const w of av.windows) {
+        const [sh, sm] = hm(w.start);
+        const [eh, em] = hm(w.end);
+        const wEnd = new Date(at(d, eh, em)).getTime();
+        let found = false;
+        for (let t = new Date(at(d, sh, sm)).getTime(); t + len <= wEnd; t += 30 * 60_000) {
+          if (t < earliest) continue;
+          const clash = get().meetings.some(
+            (m) => m.status !== "cancelled" && new Date(m.start).getTime() - buf < t + len && new Date(m.end).getTime() + buf > t,
+          );
+          if (!clash) {
+            out.push({ start: new Date(t).toISOString(), end: new Date(t + len).toISOString() });
+            usedDays.add(day.toDateString());
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+      }
+    }
+    while (out.length < count) out.push({ start: at(2 + out.length, 18), end: at(2 + out.length, 19) });
+    return out;
+  };
+
+  const stepJob = (jobId: string, idx: number, status?: Job["status"]) =>
+    set((s) => ({
+      jobs: s.jobs.map((j) =>
+        j.id !== jobId
+          ? j
+          : { ...j, status: status ?? j.status, steps: j.steps.map((st, i) => ({ ...st, status: i < idx ? "done" : i === idx ? "active" : "pending" })) },
+      ),
+    }));
+  const patchCall = (id: string, p: Partial<Call>) => set((s) => ({ calls: s.calls.map((c) => (c.id === id ? { ...c, ...p } : c)) }));
+  const fmt = (iso: string) => `${dayLabel(iso)}, ${time(iso)}`;
+  const pushApproval = (a: Omit<Approval, "id" | "status" | "createdAt">) =>
+    set((s) => ({ approvals: [{ ...a, id: uid("a"), status: "pending", createdAt: new Date().toISOString() }, ...s.approvals] }));
+
+  // ======================= actions (called from the browser) =======================
+  const actions = {
+    reset: () => {
+      set({ ...seed(), settings: { ...defaultSettings, live: get().settings.live } });
+      toast({ title: "Demo data restored", tone: "info" });
+    },
+
+    toggleSia: () => {
+      const on = !get().settings.siaActive;
+      set((s) => ({ settings: { ...s.settings, siaActive: on } }));
+      toast({ title: on ? "Sia is back on duty" : "Sia paused", body: on ? "Replies, calls and follow-ups resumed." : "No messages or calls will go out until you resume.", tone: on ? "success" : "info" });
+      log({ kind: "system", text: on ? "You resumed Sia" : "You paused Sia (kill switch)" });
+    },
+
+    updateSettings: (p: Partial<Settings>) => set((s) => ({ settings: { ...s.settings, ...p } })),
+
+    setAutonomy: (contactId: string, a: Autonomy) => {
+      set((s) => ({ contacts: s.contacts.map((c) => (c.id === contactId ? { ...c, autonomy: a } : c)) }));
+      const label = { auto: "Auto-reply", draft: "Draft for approval", never: "Notify only" }[a];
+      toast({ title: `${contact(contactId).name}: ${label}`, tone: "info" });
+    },
+
+    addContact: (c: Pick<Contact, "name" | "phone"> & Partial<Contact>) => {
+      const phone = toE164(c.phone);
+      if (!c.name?.trim() || !phone) {
+        toast({ title: "Couldn't add contact", body: "Give a name and a valid phone number (10 digits).", tone: "info" });
+        return;
+      }
+      if (get().contacts.some((x) => samePhone(x.phone, phone))) {
+        toast({ title: "Already in contacts", body: phone, tone: "info" });
+        return;
+      }
+      const nc: Contact = {
+        id: uid("c"), company: "", role: "", relation: "network", autonomy: get().settings.defaultAutonomy, language: "Hinglish",
+        hue: Math.floor(Math.random() * 360), facts: [], ...c, name: c.name.trim(), phone, demo: false,
+      };
+      set((s) => ({ contacts: [...s.contacts, nc] }));
+      log({ kind: "system", text: `Added contact ${nc.name}`, contactId: nc.id });
+      toast({ title: `${nc.name} added`, body: phone, tone: "success" });
+    },
+
+    updateContact: (id: string, p: Partial<Contact>) => {
+      const phone = p.phone !== undefined ? toE164(p.phone) : undefined;
+      if (p.phone !== undefined && !phone) {
+        toast({ title: "Invalid phone number", tone: "info" });
+        return;
+      }
+      set((s) => ({ contacts: s.contacts.map((c) => (c.id === id ? { ...c, ...p, ...(phone ? { phone, demo: false } : {}) } : c)) }));
+    },
+
+    markRead: (threadId: string) => set((s) => ({ threads: s.threads.map((t) => (t.id === threadId ? { ...t, unread: 0 } : t)) })),
+
+    toggleTakeover: (threadId: string) => {
+      const t = get().threads.find((x) => x.id === threadId);
+      if (!t) return;
+      set((s) => ({ threads: s.threads.map((x) => (x.id === threadId ? { ...x, ownerTookOver: !x.ownerTookOver } : x)) }));
+      toast({
+        title: t.ownerTookOver ? "Sia is handling this chat again" : "You took over",
+        body: t.ownerTookOver ? undefined : `Sia won't reply to ${contact(t.contactId).name} until you hand it back.`,
+        tone: "info",
+      });
+    },
+
+    sendOwnerMessage: (threadId: string, text: string) => {
+      const t = get().threads.find((x) => x.id === threadId);
+      if (!t || !text.trim()) return;
+      const id = pushMsg(threadId, "owner", text);
+      log({ kind: "whatsapp", text: `You messaged ${contact(t.contactId).name}`, contactId: t.contactId, href: `/inbox?c=${t.contactId}` });
+      if (liveWa()) {
+        void deliver(id, t.contactId, text);
+        return;
+      }
+      setTimeout(() => {
+        setTyping(threadId, true);
+        setTimeout(() => pushMsg(threadId, "contact", isHinglish(t.contactId) ? "Ji, theek hai 👍" : "Sounds good, thanks!"), 1500);
+      }, 1800);
+    },
+
+    answerApproval: (id: string, optionId: string | null, customText?: string) => {
+      const a = get().approvals.find((x) => x.id === id);
+      if (!a || a.status !== "pending") return;
+      const opt = a.options.find((o) => o.id === optionId);
+      const answer = opt?.label ?? `“${customText}”`;
+      set((s) => ({ approvals: s.approvals.map((x) => (x.id === id ? { ...x, status: "answered", answer, answeredAt: new Date().toISOString() } : x)) }));
+      log({ kind: "approval", text: `You answered “${a.title}”: ${answer}`, contactId: a.contactId, href: "/approvals" });
+      setSummary(a.contactId, `${a.question} → You chose “${answer}”${opt?.reply || customText ? "; Sia confirmed back to them." : "."}`);
+
+      const reply =
+        opt?.reply ??
+        (customText
+          ? isHinglish(a.contactId)
+            ? `${first(a.contactId)} ji, ${OWNER.first} ka message: ${customText}`
+            : `Hi ${first(a.contactId)}, a note from ${OWNER.first}: ${customText}`
+          : undefined);
+
+      set((s) => ({
+        jobs: s.jobs.map((j) =>
+          j.status === "waiting_owner" && j.contactId === a.contactId ? { ...j, status: "done", steps: j.steps.map((st) => ({ ...st, status: "done" })) } : j,
+        ),
+      }));
+
+      applyEffects(opt?.effects, a.contactId);
+      if (reply) {
+        void siaSays(a.contactId, reply, "Sent after your approval").then(() => {
+          log({ kind: "whatsapp", text: `Confirmed back to ${contact(a.contactId).name}`, contactId: a.contactId, href: `/inbox?c=${a.contactId}` });
+          toast({ title: `Sent to ${contact(a.contactId).name}`, body: reply.slice(0, 90) + (reply.length > 90 ? "…" : ""), tone: "success" });
+        });
+      } else {
+        toast({ title: "Got it", body: "No message sent.", tone: "info" });
+      }
+    },
+
+    addTask: (t: Partial<Task> & { title: string }) => addTask(t),
+    setTaskStatus: (id: string, st: TaskStatus) => {
+      set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, status: st } : t)) }));
+      if (st === "done") {
+        const t = get().tasks.find((x) => x.id === id);
+        if (t) log({ kind: "task", text: `Completed: ${t.title}`, contactId: t.contactId, href: "/tasks" });
+      }
+    },
+    deleteTask: (id: string) => set((s) => ({ tasks: s.tasks.filter((t) => t.id !== id) })),
+
+    // ---------------- Jobs (the agent at work) ----------------
+    startJob: (jobId: string, contactId: string, kind: JobKind, note?: string) => {
+      if (!get().settings.siaActive) {
+        toast({ title: "Sia is paused", body: "Resume Sia from the sidebar to run jobs.", tone: "info" });
+        return;
+      }
+      const c = contact(contactId);
+      if (!c) return;
+      const f = first(contactId);
+      const stepsByKind: Record<JobKind, string[]> = {
+        schedule: ["Understand request", "Check your calendar", `Call ${f}`, "Agree on a slot", "Confirm & send invite"],
+        follow_up: ["Understand request", `Call ${f}`, "Summarise & capture promises", "Update timeline"],
+        reminder: ["Draft reminder", "Check autonomy rules", "Send on WhatsApp"],
+      };
+      const titles: Record<JobKind, string> = { schedule: `Fix a meeting with ${c.name}`, follow_up: `Follow up with ${c.name}`, reminder: `Remind ${c.name}` };
+      const job: Job = {
+        id: jobId,
+        title: note ? `${titles[kind]} — ${note}` : titles[kind],
+        contactId,
+        status: "running",
+        createdAt: new Date().toISOString(),
+        steps: stepsByKind[kind].map((label, i) => ({ label, status: i === 0 ? "active" : "pending" })),
+      };
+      set((s) => ({ jobs: [job, ...s.jobs] }));
+      log({ kind: "system", text: `New job: ${job.title}`, contactId });
+      void runJob(job, kind, note).catch((e) => {
+        console.error("[sia] job failed", e);
+        stepJob(jobId, 99, "done");
+        toast({ title: "Job failed", body: e instanceof Error ? e.message.slice(0, 160) : String(e), tone: "info" });
+      });
+    },
+
+    /** Re-reads a real call from Agni (transcript, analysis, recording) and acts on it if that hasn't happened yet. */
+    resyncCall: (callId: string) => {
+      const c = get().calls.find((x) => x.id === callId);
+      if (!c?.live || !c.sessionId) return;
+      const job = get().jobs.find((j) => j.callId === callId);
+      const kind: JobKind = c.purpose.startsWith("Schedule") ? "schedule" : "follow_up";
+      const [a, b] = freeSlots(2);
+      void (async () => {
+        const sv = await agni.getSession(c.sessionId!);
+        const tr = await agni.getTranscript(c.sessionId!).catch(() => [] as TranscriptLine[]);
+        const st = mapStatus(sv.status);
+        if (st !== "completed" && st !== "no_answer") {
+          toast({ title: "Call still in progress", tone: "info" });
+          return;
+        }
+        await finishLiveCall(callId, { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: a, slotB: b, callStep: kind === "schedule" ? 2 : 1 }, st, sv, tr);
+        toast({ title: "Call re-synced from Agni", tone: "success" });
+      })().catch((e) => toast({ title: "Re-sync failed", body: String(e?.message ?? e).slice(0, 140), tone: "info" }));
+    },
+
+    simulateIncoming: () => {
+      const i = get().scenarioIdx % SCENARIOS.length;
+      set({ scenarioIdx: get().scenarioIdx + 1 });
+      void SCENARIOS[i]();
+    },
+  };
+
+  // ======================= jobs =======================
+  async function runJob(job: Job, kind: JobKind, note?: string) {
+    const { id: jobId, contactId } = job;
+    const c = contact(contactId);
+    const f = first(contactId);
+    const hing = isHinglish(contactId);
+    await wait(1200);
+
+    if (kind === "reminder") {
+      stepJob(jobId, 1);
+      await wait(1000);
+      stepJob(jobId, 2);
+      const text = note
+        ? hing ? `${f} ji, gentle reminder: ${note} 🙏` : `Hi ${f}, a gentle reminder: ${note} 🙏`
+        : hing ? `${f} ji, gentle reminder from ${OWNER.first} — please update when possible 🙏` : `Hi ${f}, a gentle reminder from ${OWNER.first} — please update when you can 🙏`;
+      if (c.autonomy === "auto") {
+        await siaSays(contactId, text);
+        stepJob(jobId, 99, "done");
+        log({ kind: "whatsapp", text: `Sent reminder to ${c.name}`, contactId, href: `/inbox?c=${contactId}` });
+        toast({ title: `Reminder sent to ${c.name}`, tone: "success" });
+      } else {
+        pushApproval({
+          contactId,
+          title: `Send reminder to ${f}?`,
+          question: c.autonomy === "never" ? `${c.name} is notify-only. Want Sia to send this anyway?` : `${c.name} is on “draft” — review before Sia sends.`,
+          context: "Job · Reminder",
+          draft: text,
+          source: "whatsapp",
+          options: [
+            { id: "send", label: "Send draft", primary: true, reply: text },
+            { id: "skip", label: "Don't send" },
+          ],
+        });
+        stepJob(jobId, 2, "waiting_owner");
+        toast({ title: "Draft ready for approval", body: `Reminder to ${c.name}`, tone: "brand" });
+      }
+      return;
+    }
+
+    // --- call-based jobs ---
+    if (kind === "schedule") {
+      stepJob(jobId, 1);
+      await wait(1300);
+    }
+    const [slotA, slotB] = freeSlots(2);
+    const callStep = kind === "schedule" ? 2 : 1;
+    stepJob(jobId, callStep);
+
+    if (get().settings.live) {
+      const ready = agniReady();
+      const r = routeTo(c);
+      if (ready.ok && r.to) return liveCall({ jobId, contactId, kind, note, slotA, slotB, callStep, to: r.to, redirected: r.redirected });
+      toast({ title: "Simulated call (not live)", body: ready.ok ? `Can't call ${c.name}: ${r.reason}` : `Agni: ${ready.reason}`, tone: "info" });
+    }
+    return simulatedCall({ jobId, contactId, kind, note, slotA, slotB, callStep });
+  }
+
+  type CallJob = { jobId: string; contactId: string; kind: JobKind; note?: string; slotA: { start: string; end: string }; slotB: { start: string; end: string }; callStep: number };
+
+  // ----------------------------- real call through Agni -----------------------------
+  async function liveCall(j: CallJob & { to: string; redirected: boolean }) {
+    const { jobId, contactId, kind, note, slotA, slotB } = j;
+    const c = contact(contactId);
+    const callId = uid("call");
+    set((s) => ({
+      calls: [
+        {
+          id: callId, contactId, direction: "outbound",
+          purpose: kind === "schedule" ? "Schedule a meeting" : note ? `Follow up: ${note}` : "Follow-up call",
+          status: "queued", startedAt: new Date().toISOString(), durationSec: 0, summary: "", transcript: [], analysis: [],
+          outcome: "Dialling…", sentiment: "neutral", live: true, toNumber: j.to, redirected: j.redirected,
+        },
+        ...s.calls,
+      ],
+      jobs: s.jobs.map((x) => (x.id === jobId ? { ...x, callId } : x)),
+    }));
+    log({ kind: "call", text: `Calling ${c.name} (real call${j.redirected ? `, test number ${j.to}` : ""})…`, contactId, href: `/calls?id=${callId}` });
+
+    const offered = kind === "schedule" ? `${fmt(slotA.start)} or ${fmt(slotB.start)}` : "";
+    const facts = c.facts.slice(0, 4).join("; ");
+    let sessionId: string;
+    try {
+      sessionId = await agni.createCall(
+        j.to,
+        {
+          owner_name: OWNER.name,
+          contact_name: c.name,
+          today: new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" }),
+          purpose: kind === "schedule" ? "schedule_meeting" : "follow_up",
+          goal: kind === "schedule" ? `Fix a meeting with ${c.name}${note ? ` about ${note}` : ""}` : note ? `Get an update on: ${note}` : "Get an update on where things stand",
+          context: [c.company && `${c.name} is ${c.role ? `${c.role} at ` : "from "}${c.company}.`, facts].filter(Boolean).join(" ") || "No extra context.",
+          proposed_slots: offered || "not applicable",
+        },
+        { sia_call_id: callId, sia_job_id: jobId, sia_contact: c.name },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      patchCall(callId, { status: "no_answer", outcome: "Call failed to start", error: msg.slice(0, 300) });
+      stepJob(jobId, 99, "done");
+      toast({ title: "Agni couldn't place the call", body: msg.slice(0, 160), tone: "info" });
+      return;
+    }
+    patchCall(callId, { sessionId });
+    await followCall(callId, sessionId, { ...j });
+  }
+
+  const mapStatus = (s: string): CallStatus => {
+    if (/no_answer|busy|fail|cancel|reject|declin|unreach|error/.test(s)) return "no_answer";
+    if (/complet|ended|finish|done/.test(s)) return "completed";
+    if (/progress|ongoing|active|answer|connected/.test(s)) return "in_progress";
+    if (/ring/.test(s)) return "ringing";
+    return "queued";
+  };
+
+  async function followCall(callId: string, sessionId: string, j: CallJob) {
+    const startedAt = Date.now();
+    let answeredAt = 0;
+    let status: CallStatus = "queued";
+    let sv: agni.SessionView | null = null;
+    // 1) follow the call until it ends (max ~12 min)
+    while (Date.now() - startedAt < 12 * 60_000) {
+      await wait(3000);
+      try {
+        sv = await agni.getSession(sessionId);
+      } catch {
+        continue;
+      }
+      status = mapStatus(sv.status);
+      if (status === "in_progress" && !answeredAt) answeredAt = Date.now();
+      const p: Partial<Call> = {
+        status: status === "completed" || status === "no_answer" ? "in_progress" : status,
+        durationSec: sv.durationSec || (answeredAt ? Math.round((Date.now() - answeredAt) / 1000) : 0),
+      };
+      if (status === "in_progress") {
+        p.outcome = "On the call";
+        try {
+          const tr = await agni.getTranscript(sessionId);
+          if (tr.length) p.transcript = tr;
+        } catch {
+          /* live transcript not available yet */
+        }
+      } else if (status === "ringing") p.outcome = "Ringing…";
+      patchCall(callId, p);
+      if (status === "completed" || status === "no_answer") break;
+    }
+    // 2) wait for transcript + post-call analysis (they land a little after hang-up)
+    let transcript: TranscriptLine[] = [];
+    for (let i = 0; i < 24; i++) {
+      try {
+        sv = await agni.getSession(sessionId);
+        transcript = await agni.getTranscript(sessionId).catch(() => transcript);
+      } catch {
+        /* retry */
+      }
+      if (status === "no_answer" || (sv?.analysis && Object.keys(sv.analysis).length)) break;
+      await wait(5000);
+    }
+    await finishLiveCall(callId, j, status, sv, transcript);
+  }
+
+  // Agni returns each analysis field as { type, value }
+  const str = (v: unknown): string => {
+    if (v && typeof v === "object" && "value" in (v as object)) return str((v as { value: unknown }).value);
+    return typeof v === "string" ? v.trim() : v == null ? "" : String(v).trim();
+  };
+  const parseSlot = (v: unknown): string | null => {
+    const s = str(v);
+    const m = s.match(/(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    const d = new Date(`${m[1]}T${m[2].padStart(2, "0")}:${m[3]}:00+05:30`);
+    return isNaN(+d) ? null : d.toISOString();
+  };
+
+  async function finishLiveCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
+    const { jobId, contactId, kind, note, slotA, callStep } = j;
+    const c = contact(contactId);
+    const f = first(contactId);
+    const hing = isHinglish(contactId);
+    const a = (sv?.analysis ?? {}) as Record<string, unknown>;
+    const outcome = str(a.outcome).toLowerCase() || (status === "no_answer" ? "no_answer" : "");
+    const agreed = parseSlot(a.agreed_slot);
+    const requested = parseSlot(a.requested_slot);
+    const location = str(a.location);
+    const question = str(a.question_for_owner);
+    const promises = str(a.promises);
+    const callback = parseSlot(a.callback_time);
+    const summary = sv?.summary || str(a.summary_line) || (status === "no_answer" ? `${c.name} didn't pick up.` : "Call finished.");
+
+    const analysis = [
+      outcome && { label: "Outcome", value: outcome },
+      agreed && { label: "Agreed slot", value: fmt(agreed) },
+      requested && { label: "Requested slot", value: fmt(requested) },
+      location && { label: "Place", value: location },
+      promises && { label: "Promises", value: promises },
+      callback && { label: "Call back", value: fmt(callback) },
+      question && { label: "Needs you", value: question },
+      sv?.disconnectReason && { label: "Ended", value: sv.disconnectReason },
+    ].filter(Boolean) as { label: string; value: string }[];
+
+    const noAnswer = status === "no_answer" || outcome === "no_answer";
+    patchCall(callId, {
+      status: noAnswer ? "no_answer" : "completed",
+      durationSec: sv?.durationSec ?? 0,
+      transcript: transcript.length ? transcript : get().calls.find((x) => x.id === callId)?.transcript ?? [],
+      summary,
+      analysis,
+      recordingUrl: sv?.recordingUrl || undefined,
+      outcome: noAnswer ? "No answer" : outcome === "needs_owner" ? "Needs your decision" : outcome === "declined" ? "Declined" : agreed ? "Meeting agreed" : "Call done",
+      sentiment: outcome === "declined" ? "negative" : noAnswer ? "neutral" : "positive",
+      error: sv?.error || undefined,
+    });
+    stepJob(jobId, callStep + 1);
+    if (get().calls.find((x) => x.id === callId)?.actionsApplied) return;
+    patchCall(callId, { actionsApplied: true });
+
+    if (noAnswer) {
+      addTask({ title: `Try ${f} again${note ? `: ${note}` : ""}`, contactId, due: at(0, 18), source: "call", assignee: "sia" });
+      stepJob(jobId, 99, "done");
+      log({ kind: "call", text: `${c.name} didn't answer — retry task added`, contactId, href: `/calls?id=${callId}` });
+      toast({ title: `${c.name} didn't pick up`, body: "Sia added a task to try again.", tone: "info" });
+      return;
+    }
+
+    if (promises) addTask({ title: promises, contactId, due: at(1, 18), source: "call", assignee: "them" });
+    if (callback) addTask({ title: `Call ${c.name} back`, contactId, due: callback, source: "call", assignee: "sia", priority: "high" });
+    setSummary(contactId, `Call: ${summary}`);
+
+    const mode = /meet|zoom|video|teams/i.test(location) ? "video" : /phone|call/i.test(location) ? "phone" : "in_person";
+    const meetingAt = (start: string): Omit<Meeting, "id"> => ({
+      title: `Meeting with ${c.name}`, contactIds: [contactId], start, end: new Date(+new Date(start) + get().settings.availability.meetingMins * 60_000).toISOString(),
+      location: location || (c.company ? `${c.company} office` : "TBD"), mode, status: "confirmed", arrangedBy: "sia", notes: note,
+    });
+    const confirmText = (iso: string) =>
+      hing ? `${f} ji, ${fmt(iso)} confirm hai ✅ Calendar invite bhej diya hai. — Sia (${OWNER.first} ki assistant)` : `Hi ${f}, confirmed for ${fmt(iso)} ✅ Calendar invite on its way. — Sia, ${OWNER.first}'s assistant`;
+
+    if (kind === "schedule" && agreed && outcome !== "needs_owner") {
+      // the person picked one of the slots Sia was allowed to offer → book it
+      stepJob(jobId, 4);
+      applyEffects([{ type: "meeting_create", meeting: meetingAt(agreed) }], contactId);
+      await siaSays(contactId, confirmText(agreed));
+      stepJob(jobId, 99, "done");
+      log({ kind: "call", text: `Called ${c.name} — meeting fixed for ${fmt(agreed)}`, contactId, href: `/calls?id=${callId}` });
+      toast({ title: `Meeting booked with ${c.name}`, body: fmt(agreed), tone: "success" });
+      return;
+    }
+
+    if (kind === "schedule" && requested) {
+      const base = meetingAt(requested);
+      pushApproval({
+        contactId,
+        title: `Meeting with ${f}: ${dayLabel(requested)} ${time(requested)}?`,
+        question: `On the call, ${f} couldn't do the slots Sia offered and asked for ${fmt(requested)}.${question ? ` ${question}` : ""}`,
+        context: `Real call · ${c.company || c.phone}`,
+        source: "call",
+        options: [
+          { id: "ok", label: `Approve ${time(requested)}`, primary: true, reply: confirmText(requested), effects: [{ type: "meeting_create", meeting: base }] },
+          { id: "orig", label: "Insist on original", reply: hing ? `${f} ji, ${OWNER.first} ${fmt(slotA.start)} hi prefer karenge — ho payega? 🙏` : `Hi ${f}, ${OWNER.first} would prefer ${fmt(slotA.start)} — could that work? 🙏` },
+          { id: "video", label: "Make it a video call", reply: hing ? `${f} ji, ${fmt(requested)} pe video call rakhte hain? Link bhej dungi.` : `Hi ${f}, shall we make ${fmt(requested)} a video call? I'll send a link.`, effects: [{ type: "meeting_create", meeting: { ...base, mode: "video", location: "Google Meet" } }] },
+        ],
+      });
+      stepJob(jobId, 4, "waiting_owner");
+      log({ kind: "approval", text: `Asked you: ${f} wants ${fmt(requested)}`, contactId, href: "/approvals" });
+      toast({ title: "Sia needs your decision", body: `${f} asked for ${fmt(requested)}`, tone: "brand" });
+      return;
+    }
+
+    if (question || outcome === "needs_owner") {
+      pushApproval({
+        contactId,
+        title: `${f} needs your answer`,
+        question: question || summary,
+        context: `Real call · ${c.company || c.phone}`,
+        source: "call",
+        options: [
+          { id: "yes", label: "Yes, tell them okay", primary: true, reply: hing ? `${f} ji, ${OWNER.first} ji ne haan bola hai 👍` : `Hi ${f}, ${OWNER.first} says yes 👍` },
+          { id: "self", label: "I'll handle it myself" },
+        ],
+      });
+      stepJob(jobId, callStep + 2, "waiting_owner");
+      toast({ title: "Sia needs your decision", body: (question || summary).slice(0, 90), tone: "brand" });
+      return;
+    }
+
+    stepJob(jobId, 99, "done");
+    log({ kind: "call", text: `Called ${c.name} — ${outcome || "done"}`, contactId, href: `/calls?id=${callId}` });
+    toast({ title: `Call with ${c.name} done`, body: summary.slice(0, 100), tone: "success" });
+  }
+
+  // ----------------------------- simulated call -----------------------------
+  async function simulatedCall(j: CallJob) {
+    const { jobId, contactId, kind, note, slotA, slotB, callStep } = j;
+    const c = contact(contactId);
+    const f = first(contactId);
+    const hing = isHinglish(contactId);
+    const callId = uid("call");
+    const script = buildScript(kind, f, hing, slotA.start, slotB.start, note);
+    set((s) => ({
+      calls: [
+        {
+          id: callId, contactId, direction: "outbound",
+          purpose: kind === "schedule" ? "Schedule a meeting" : note ? `Follow up: ${note}` : "Follow-up call",
+          status: "ringing", startedAt: new Date().toISOString(), durationSec: 0, summary: "", transcript: [], analysis: [],
+          outcome: "In progress", sentiment: "neutral",
+        },
+        ...s.calls,
+      ],
+      jobs: s.jobs.map((x) => (x.id === jobId ? { ...x, callId } : x)),
+    }));
+    log({ kind: "call", text: `Calling ${c.name}…`, contactId, href: `/calls?id=${callId}` });
+    await wait(2600);
+    patchCall(callId, { status: "in_progress" });
+    const t0 = Date.now();
+    for (const line of script) {
+      await wait(1500 + line.text.length * 12);
+      set((s) => ({
+        calls: s.calls.map((x) => (x.id === callId ? { ...x, transcript: [...x.transcript, line], durationSec: Math.round((Date.now() - t0) / 1000) * 4 } : x)),
+      }));
+    }
+    await wait(900);
+    stepJob(jobId, callStep + 1);
+
+    if (kind === "follow_up") {
+      patchCall(callId, {
+        status: "completed", sentiment: "positive", outcome: "Commitment captured",
+        summary: `${c.name} confirmed they're on it${note ? ` (“${note}”)` : ""} and promised an update by tomorrow 6pm. No decision needed from you.`,
+        analysis: [
+          { label: "Outcome", value: "done" },
+          { label: "Promise (them)", value: "Update by tomorrow 6 PM" },
+          { label: "Mood", value: "Positive" },
+        ],
+      });
+      await wait(1000);
+      stepJob(jobId, 3);
+      addTask({ title: `Check ${f}'s update${note ? `: ${note}` : ""}`, contactId, due: at(1, 18), source: "call", assignee: "them" });
+      await wait(700);
+      stepJob(jobId, 99, "done");
+      log({ kind: "call", text: `Called ${c.name} — promise captured`, contactId, href: `/calls?id=${callId}` });
+      toast({ title: `Call with ${c.name} done`, body: "Summary & follow-up task added.", tone: "success" });
+      return;
+    }
+
+    patchCall(callId, {
+      status: "completed", sentiment: "positive",
+      outcome: c.autonomy === "auto" ? "Meeting booked" : "Needs your decision",
+      summary: `Sia offered ${fmt(slotA.start)}. ${f} can't make it and suggested ${fmt(slotB.start)} instead — you're free then. ${
+        c.autonomy === "auto" ? "Contact is on auto, so Sia confirmed and sent the invite." : "Sia said she'd confirm with you."
+      }`,
+      analysis: [
+        { label: "Outcome", value: c.autonomy === "auto" ? "done" : "needs_owner" },
+        { label: "Offered slot", value: fmt(slotA.start) },
+        { label: "Agreed / requested", value: fmt(slotB.start) },
+        { label: "Mode", value: "In person" },
+      ],
+    });
+    const meetingBase: Omit<Meeting, "id"> = {
+      title: `Meeting with ${c.name}`, contactIds: [contactId], start: slotB.start, end: slotB.end,
+      location: `${c.company} office`, mode: "in_person", status: "confirmed", arrangedBy: "sia", notes: note,
+    };
+    const confirmText = hing
+      ? `${f} ji, ${fmt(slotB.start)} confirm hai ✅ ${OWNER.first} aapke office aayenge. Calendar invite bhej diya hai.`
+      : `Hi ${f}, confirmed for ${fmt(slotB.start)} ✅ ${OWNER.first} will come to your office. Calendar invite sent.`;
+
+    if (c.autonomy === "auto") {
+      await wait(800);
+      stepJob(jobId, 4);
+      applyEffects([{ type: "meeting_create", meeting: meetingBase }], contactId);
+      await siaSays(contactId, confirmText);
+      stepJob(jobId, 99, "done");
+      toast({ title: `Meeting booked with ${c.name}`, body: fmt(slotB.start), tone: "success" });
+    } else {
+      pushApproval({
+        contactId,
+        title: `Meeting with ${f}: ${dayLabel(slotB.start)} ${time(slotB.start)}?`,
+        question: `On the call, ${f} couldn't do ${fmt(slotA.start)} and asked for ${fmt(slotB.start)}. You're free then.`,
+        context: `Call · ${c.company}`,
+        source: "call",
+        options: [
+          { id: "ok", label: `Approve ${time(slotB.start)}`, primary: true, reply: confirmText, effects: [{ type: "meeting_create", meeting: meetingBase }] },
+          { id: "orig", label: "Insist on original", reply: hing ? `${f} ji, ${OWNER.first} ${fmt(slotA.start)} hi prefer karenge — ho payega? 🙏` : `Hi ${f}, ${OWNER.first} would prefer ${fmt(slotA.start)} — could that work? 🙏` },
+          { id: "video", label: "Make it a video call", reply: hing ? `${f} ji, ${fmt(slotB.start)} pe video call rakhte hain? Link bhej dungi.` : `Hi ${f}, shall we make ${fmt(slotB.start)} a video call? I'll send a link.`, effects: [{ type: "meeting_create", meeting: { ...meetingBase, mode: "video", location: "Google Meet" } }] },
+        ],
+      });
+      stepJob(jobId, 4, "waiting_owner");
+      log({ kind: "approval", text: `Asked you: ${f} wants ${fmt(slotB.start)}`, contactId, href: "/approvals" });
+      toast({ title: "Sia needs your decision", body: `${f} asked for ${fmt(slotB.start)}`, tone: "brand" });
+    }
+  }
+
+  // ======================= real inbound WhatsApp =======================
+  async function draftReply(contactId: string, text: string): Promise<string> {
+    const c = contact(contactId);
+    const f = first(contactId);
+    const fallback = isHinglish(contactId)
+      ? `${f} ji, message mil gaya 🙏 Main ${OWNER.first} ji ko bata deti hoon aur jaldi aapko update karti hoon. — Sia`
+      : `Hi ${f}, got your message 🙏 I'll pass it to ${OWNER.first} and get back to you shortly. — Sia`;
+    if (!process.env.ANTHROPIC_API_KEY) return fallback;
+    try {
+      const tid = threadFor(contactId).id;
+      const recent = get().messages.filter((m) => m.threadId === tid).slice(-10)
+        .map((m) => `${m.from === "contact" ? c.name : m.from === "sia" ? "Sia" : OWNER.first}: ${m.text}`).join("\n");
+      const res = await new Anthropic().messages.create({
+        model: "claude-opus-5-5",
+        max_tokens: 400,
+        system: `You are Sia, the WhatsApp assistant of ${OWNER.name} (${OWNER.company}). Write ONE short WhatsApp reply to ${c.name} in their language (${c.language}). Be warm and brief. Never agree to prices, money, deadlines or commitments, and never confirm a new meeting time yourself: say you'll check with ${OWNER.first} and get back. Output only the message text.`,
+        messages: [{ role: "user", content: `Facts about ${c.name}: ${c.facts.join("; ") || "none"}\n\nRecent chat:\n${recent}\n\nNew message from ${c.name}: ${text}` }],
+      });
+      const out = res.content.map((b) => (b.type === "text" ? b.text : "")).join("").trim();
+      return out || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  async function onInbound(m: wax.Inbound) {
+    if (m.waId && get().seenWa.includes(m.waId)) return;
+    if (m.waId) set((s) => ({ seenWa: [...s.seenWa, m.waId].slice(-500) }));
+    let phone = m.phone;
+    if (!phone && m.conversationId) phone = (await wax.getConversation(m.conversationId))?.phone ?? "";
+    const tp = testPhone();
+    let c = get().contacts.find((x) => !x.demo && samePhone(x.phone, phone));
+    if (!c && tp.e164 && samePhone(tp.e164, phone)) {
+      // test mode: replies from the test phone belong to whoever Sia last messaged/called through it
+      const last = get().lastRoutedContactId;
+      c = (last && contact(last)) || get().contacts.find((x) => x.id === "c_test");
+      if (!c) {
+        actions.addContact({ name: "You (test phone)", phone: tp.e164, relation: "network", autonomy: "auto" });
+        c = get().contacts.find((x) => samePhone(x.phone, tp.e164));
+      }
+    }
+    if (!c) {
+      const e164 = toE164(phone);
+      if (!e164) return; // can't identify the sender
+      actions.addContact({ name: m.name || e164, phone: e164 });
+      c = get().contacts.find((x) => samePhone(x.phone, e164));
+      if (!c) return;
+    }
+    const cid = c.id;
+    const t = threadFor(cid);
+    pushMsg(t.id, "contact", m.text, "WhatsApp");
+    setSummary(cid, `Last message: “${m.text.slice(0, 120)}”`);
+    toast({ title: `WhatsApp · ${c.name}`, body: m.text.slice(0, 80), tone: "info" });
+    const fresh = get().threads.find((x) => x.id === t.id)!;
+    if (!get().settings.siaActive || fresh.ownerTookOver) {
+      log({ kind: "whatsapp", text: `${c.name} messaged — Sia ${fresh.ownerTookOver ? "stayed quiet (you took over)" : "is paused"}`, contactId: cid, href: `/inbox?c=${cid}` });
+      return;
+    }
+    if (c.autonomy === "never") {
+      addTask({ title: `Reply to ${c.name}: “${m.text.slice(0, 60)}”`, contactId: cid, due: at(0, 20), priority: "high", source: "whatsapp", assignee: "me" });
+      log({ kind: "system", text: `${c.name} messaged — notify-only, added a task for you`, contactId: cid, href: `/inbox?c=${cid}` });
+      return;
+    }
+    const reply = await draftReply(cid, m.text);
+    if (c.autonomy === "auto") {
+      await siaSays(cid, reply);
+      log({ kind: "whatsapp", text: `Auto-replied to ${c.name}`, contactId: cid, href: `/inbox?c=${cid}` });
+    } else {
+      pushApproval({
+        contactId: cid,
+        title: `Reply to ${first(cid)}?`,
+        question: `${c.name} wrote: “${m.text.slice(0, 160)}”. Sia drafted a reply.`,
+        context: "WhatsApp · live",
+        draft: reply,
+        source: "whatsapp",
+        options: [
+          { id: "send", label: "Send draft", primary: true, reply },
+          { id: "none", label: "Don't reply" },
+        ],
+      });
+      log({ kind: "approval", text: `Drafted a reply to ${c.name} — waiting for you`, contactId: cid, href: "/approvals" });
+      toast({ title: "Draft waiting for you", body: `Reply to ${c.name}`, tone: "brand" });
+    }
+  }
+
+  const syncWhatsApp = () => {
+    const ok = waxReady().ok;
+    if (ok && !stopWa) {
+      stopWa = wax.listen(
+        (m) => void onInbound(m).catch((e) => console.error("[sia] inbound failed", e)),
+        (st) => {
+          const changed = st.connected !== wa.connected || st.error !== wa.error;
+          wa.connected = st.connected;
+          wa.error = st.error;
+          if (changed) schedulePush();
+        },
+      );
+    } else if (!ok && stopWa) {
+      stopWa();
+      stopWa = null;
+      wa.connected = false;
+    }
+  };
+  syncWhatsApp();
+
+  // ======================= demo inbound scenarios (simulated) =======================
+  const sim = (cid: string, text: string, note?: string) => siaSays(cid, text, note, { simulated: true });
+  async function inbound(cid: string, text: string, handle: () => Promise<void> | void) {
+    const t = threadFor(cid);
+    pushMsg(t.id, "contact", text);
+    const c = contact(cid);
+    toast({ title: `New WhatsApp · ${c.name}`, body: text.slice(0, 80), tone: "info" });
+    const fresh = get().threads.find((x) => x.id === t.id)!;
+    if (!get().settings.siaActive || fresh.ownerTookOver) {
+      log({ kind: "whatsapp", text: `${c.name} messaged — Sia ${fresh.ownerTookOver ? "stayed quiet (you took over)" : "is paused"}`, contactId: cid, href: `/inbox?c=${cid}` });
+      return;
+    }
+    await wait(900);
+    await handle();
+  }
+  const has = (id: string) => get().contacts.some((c) => c.id === id);
+  const SCENARIOS: (() => Promise<void>)[] = [
+    () =>
+      !has("c_priya") ? Promise.resolve() :
+      inbound("c_priya", "Sia, sir kal 5 baje free hain? Orion wale follow-up call chahte hain.", async () => {
+        const start = at(1, 17);
+        const end = at(1, 17, 30);
+        await sim("c_priya", "Haan Priya, kal 5–5:30 free hai. Maine calendar mein block kar diya ✅ Invite Orion team ko bhej do.");
+        applyEffects([{ type: "meeting_create", meeting: { title: "Orion Foods follow-up", contactIds: ["c_priya"], start, end, location: "Google Meet", mode: "video", status: "confirmed", arrangedBy: "sia" } }], "c_priya");
+        log({ kind: "whatsapp", text: "Auto-replied to Priya and blocked tomorrow 5pm", contactId: "c_priya", href: "/inbox?c=c_priya" });
+        setSummary("c_priya", "Priya asked for an Orion follow-up tomorrow 5pm — Sia checked your calendar, confirmed and blocked the slot.");
+      }),
+    () =>
+      !has("c_karan") ? Promise.resolve() :
+      inbound("c_karan", "Also, could you share rough pricing for ~1,200 calls/day before the demo? Our CFO wants a ballpark.", async () => {
+        await sim("c_karan", `Thanks Karan! Let me check with ${OWNER.first} and get back to you shortly.`);
+        const draft = `Hi Karan, for ~1,200 calls/day you'd fall in our Growth plan — roughly ₹1.1–1.4L/month depending on languages and integrations. ${OWNER.first} will bring a detailed sheet to the demo.`;
+        pushApproval({
+          contactId: "c_karan",
+          title: "Share ballpark pricing with Karan?",
+          question: "Karan's CFO wants a pricing ballpark before the demo. Sia drafted a reply — pricing always needs your OK.",
+          context: "WhatsApp · Malhotra Warehousing",
+          draft,
+          source: "whatsapp",
+          options: [
+            { id: "send", label: "Send draft", primary: true, reply: draft, effects: [{ type: "task_create", title: "Bring detailed pricing sheet to Karan demo", contactId: "c_karan", due: at(2, 10) }] },
+            { id: "demo", label: "Discuss at demo", reply: `Hi Karan, ${OWNER.first} would prefer to walk your CFO through pricing at the demo — it depends a lot on your flows. Hope that's okay!` },
+            { id: "none", label: "Don't reply" },
+          ],
+        });
+        log({ kind: "approval", text: "Drafted pricing reply for Karan — waiting for you", contactId: "c_karan", href: "/approvals" });
+        toast({ title: "Draft waiting for you", body: "Pricing reply to Karan", tone: "brand" });
+      }),
+    () =>
+      !has("c_neha") ? Promise.resolve() :
+      inbound("c_neha", "Also — could we move the board call 30 minutes earlier? I have a conflict.", async () => {
+        addTask({ title: "Reply to Neha: move board call 30 min earlier?", contactId: "c_neha", due: at(0, 20), priority: "high", source: "whatsapp", assignee: "me" });
+        log({ kind: "system", text: "VIP message from Neha — notified you, no auto-reply", contactId: "c_neha", href: "/inbox?c=c_neha" });
+        toast({ title: "VIP: Neha needs you", body: "Sia didn't reply — added a high-priority task.", tone: "brand" });
+      }),
+    () =>
+      !has("c_sanjay") ? Promise.resolve() :
+      inbound("c_sanjay", "Deepak Arora ka number: +91 98990 12345. Kal 11 baje ke baad call karna, tab free hain.", async () => {
+        await sim("c_sanjay", "Thanks Sanjay ji 🙏 Kal 11:30 ki call schedule kar di hai, main khud call kar lungi.");
+        set((s) => ({ tasks: s.tasks.map((t) => (t.id === "tk4" ? { ...t, due: at(1, 11, 30), title: "Call Deepak Arora (+91 98990 12345) at 11:30" } : t)) }));
+        log({ kind: "task", text: "Rescheduled call with Deepak Arora to tomorrow 11:30", contactId: "c_sanjay", href: "/tasks" });
+      }),
+    () =>
+      !has("c_mom") ? Promise.resolve() :
+      inbound("c_mom", "Aur haan, aate hue mithai le aana 😄", async () => {
+        addTask({ title: "Buy mithai for Sunday lunch", contactId: "c_mom", due: at(1, 19), priority: "low", source: "whatsapp", assignee: "me" });
+        log({ kind: "task", text: "Family chat — added “Buy mithai” to your tasks", contactId: "c_mom", href: "/tasks" });
+      }),
+  ];
+
+  // resume following live calls that were in flight when the server restarted
+  for (const c of get().calls) {
+    if (c.live && c.sessionId && c.status !== "completed" && c.status !== "no_answer") {
+      const job = get().jobs.find((j) => j.callId === c.id);
+      const kind: JobKind = c.purpose.startsWith("Schedule") ? "schedule" : "follow_up";
+      const [slot] = freeSlots(1);
+      void followCall(c.id, c.sessionId, { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: slot, slotB: slot, callStep: kind === "schedule" ? 2 : 1 }).catch(() => {});
+    }
+  }
+
+  return {
+    snapshot,
+    subscribe: (l: (e: Event) => void) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    dispatch: (name: string, args: unknown[]) => {
+      const fn = (actions as Record<string, (...a: unknown[]) => unknown>)[name];
+      if (typeof fn !== "function") throw new Error(`unknown action ${name}`);
+      fn(...args);
+    },
+    syncWhatsApp,
+    /** inbound WhatsApp from the webhook (deduped with the live stream by message id) */
+    ingestWhatsApp: (m: wax.Inbound) => onInbound(m),
+  };
+}
+
+// ---------------------------------------------------------------------------
+function buildScript(kind: JobKind, f: string, hing: boolean, a: string, b: string, note?: string): TranscriptLine[] {
+  const A = `${dayLabel(a).toLowerCase()} ${time(a)}`;
+  const B = `${dayLabel(b).toLowerCase()} ${time(b)}`;
+  if (kind === "follow_up") {
+    return hing
+      ? [
+          { speaker: "sia", text: `Namaste ${f} ji, Sia bol rahi hoon, ${OWNER.first} ki assistant. Ek chhota follow-up tha.` },
+          { speaker: "contact", text: "Haan ji, boliye." },
+          { speaker: "sia", text: note ? `${note} — iska status kya hai?` : "Pichhli baat ka status jaanna tha." },
+          { speaker: "contact", text: "Kaam chal raha hai, kal shaam 6 baje tak update de dunga." },
+          { speaker: "sia", text: "Perfect, main note kar leti hoon. Dhanyavaad!" },
+        ]
+      : [
+          { speaker: "sia", text: `Hi ${f}, this is Sia, ${OWNER.first}'s assistant. Quick follow-up — is now okay?` },
+          { speaker: "contact", text: "Sure, go ahead." },
+          { speaker: "sia", text: note ? `Checking in on: ${note}.` : "Checking in on where things stand." },
+          { speaker: "contact", text: "It's in progress, you'll have an update by 6pm tomorrow." },
+          { speaker: "sia", text: "Great, I'll note that. Thank you!" },
+        ];
+  }
+  return hing
+    ? [
+        { speaker: "sia", text: `Namaste ${f} ji, Sia bol rahi hoon, ${OWNER.first} Singh ki assistant. Ek meeting fix karni thi${note ? ` — ${note}` : ""}.` },
+        { speaker: "contact", text: "Haan ji, bataiye kab?" },
+        { speaker: "sia", text: `${OWNER.first} ji ${A} free hain. Aapke liye chalega?` },
+        { speaker: "contact", text: `Us time toh mushkil hai. ${B} ho sakta hai?` },
+        { speaker: "sia", text: "Theek hai, main confirm karke aapko WhatsApp pe batati hoon." },
+        { speaker: "contact", text: "Done, thank you Sia ji." },
+      ]
+    : [
+        { speaker: "sia", text: `Hi ${f}, this is Sia calling on behalf of ${OWNER.name}. I'd like to set up a meeting${note ? ` about ${note}` : ""}.` },
+        { speaker: "contact", text: "Sure, when were you thinking?" },
+        { speaker: "sia", text: `${OWNER.first} is free ${A}. Does that work?` },
+        { speaker: "contact", text: `That's tricky for me. Could we do ${B} instead?` },
+        { speaker: "sia", text: "Noted — I'll confirm and WhatsApp you shortly." },
+        { speaker: "contact", text: "Perfect, thanks." },
+      ];
+}
+
+// one engine per server process (survives dev hot reloads)
+type Engine = ReturnType<typeof createEngine>;
+const g = globalThis as unknown as { __siaEngine?: Engine };
+export function engine(): Engine {
+  if (!g.__siaEngine) g.__siaEngine = createEngine();
+  return g.__siaEngine;
+}
