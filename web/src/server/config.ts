@@ -36,13 +36,14 @@ export function agniConfig() {
     base: env("AGNI_BASE_URL").replace(/\/$/, "") || "https://api.ravan.ai",
     key: env("AGNI_API_KEY"),
     agentId: env("AGNI_AGENT_ID"),
+    inboundAgentId: env("AGNI_INBOUND_AGENT_ID"),
     from: toE164(env("AGNI_CALLER_E164")),
   };
 }
 
 export function waxConfig() {
   return {
-    base: env("WHATSAPPX_BASE_URL").replace(/\/$/, "") || "http://127.0.0.1:8082",
+    base: env("WHATSAPPX_BASE_URL").replace(/\/$/, "") || "https://whatsappx.si",
     key: env("WHATSAPPX_API_KEY"),
     channelId: env("WHATSAPPX_CHANNEL_ID"),
   };

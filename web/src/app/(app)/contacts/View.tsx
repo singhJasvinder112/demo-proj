@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Brain, Check, MessageCircle, Pencil, Phone, Plus, Search, X } from "lucide-react";
+import { Brain, Check, MessageCircle, Pencil, Phone, Plus, Search, Trash2, X } from "lucide-react";
 import { useSia } from "@/lib/store";
 import type { Contact } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -76,6 +76,7 @@ export function ContactsPage() {
 
 function ContactDrawer({ c, onClose }: { c: Contact; onClose: () => void }) {
   const setAutonomy = useSia((s) => s.setAutonomy);
+  const del = useSia((s) => s.deleteContact);
   const start = useSia((s) => s.startJob);
   const allCalls = useSia((s) => s.calls);
   const calls = allCalls.filter((x) => x.contactId === c.id);
@@ -157,6 +158,17 @@ function ContactDrawer({ c, onClose }: { c: Contact; onClose: () => void }) {
               ))}
             </ul>
             <p className="mt-2 text-[11px] text-ink-400">Learned automatically from chats and calls.</p>
+            <button
+              onClick={() => {
+                if (confirm(`Remove ${c.name} and their chat from Sia?`)) {
+                  del(c.id);
+                  onClose();
+                }
+              }}
+              className="mt-6 flex items-center gap-1.5 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
+            >
+              <Trash2 size={13} /> Delete contact
+            </button>
           </div>
         </div>
       </div>

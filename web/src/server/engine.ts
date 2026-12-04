@@ -33,9 +33,10 @@ export interface Data {
   scenarioIdx: number;
   lastRoutedContactId?: string; // test mode: whose conversation the test phone stands in for
   seenWa: string[]; // dedupe of inbound WhatsApp message ids
+  inboundSince?: string; // inbound calls before this aren't imported
 }
 
-export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId"> & { integrations: Integrations };
+export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId" | "inboundSince"> & { integrations: Integrations };
 export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: Toast };
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -98,9 +99,10 @@ function createEngine() {
     };
   };
   const snapshot = (): Snapshot => {
-    const { seenWa: _s, lastRoutedContactId: _l, ...rest } = get();
+    const { seenWa: _s, lastRoutedContactId: _l, inboundSince: _i, ...rest } = get();
     void _s;
     void _l;
+    void _i;
     return { ...rest, integrations: integrations() };
   };
   const emit = (e: Event) => listeners.forEach((l) => l(e));
@@ -209,23 +211,22 @@ function createEngine() {
    * working days + time windows, no clash with meetings (plus buffer), and
    * at least minNoticeHours from now. Returns up to `count` slots on different days.
    */
-  const freeSlots = (count: number): { start: string; end: string }[] => {
+  const freeSlots = (count: number, perDay = 1, fill = true): { start: string; end: string }[] => {
     const av = get().settings.availability;
     const len = Math.max(15, av.meetingMins) * 60_000;
     const buf = Math.max(0, av.bufferMins) * 60_000;
     const earliest = Date.now() + Math.max(0, av.minNoticeHours) * 3600_000;
     const hm = (v: string) => v.split(":").map(Number) as [number, number];
     const out: { start: string; end: string }[] = [];
-    const usedDays = new Set<string>();
     for (let d = 0; d < 21 && out.length < count; d++) {
       const day = new Date(at(d, 12));
       if (!av.days.includes(day.getDay())) continue;
-      if (usedDays.has(day.toDateString())) continue;
+      let today = 0;
       for (const w of av.windows) {
+        if (today >= perDay || out.length >= count) break;
         const [sh, sm] = hm(w.start);
         const [eh, em] = hm(w.end);
         const wEnd = new Date(at(d, eh, em)).getTime();
-        let found = false;
         for (let t = new Date(at(d, sh, sm)).getTime(); t + len <= wEnd; t += 30 * 60_000) {
           if (t < earliest) continue;
           const clash = get().meetings.some(
@@ -233,15 +234,13 @@ function createEngine() {
           );
           if (!clash) {
             out.push({ start: new Date(t).toISOString(), end: new Date(t + len).toISOString() });
-            usedDays.add(day.toDateString());
-            found = true;
-            break;
+            today++;
+            break; // at most one slot per time range per day
           }
         }
-        if (found) break;
       }
     }
-    while (out.length < count) out.push({ start: at(2 + out.length, 18), end: at(2 + out.length, 19) });
+    while (fill && out.length < count) out.push({ start: at(2 + out.length, 18), end: at(2 + out.length, 19) });
     return out;
   };
 
@@ -306,6 +305,24 @@ function createEngine() {
         return;
       }
       set((s) => ({ contacts: s.contacts.map((c) => (c.id === id ? { ...c, ...p, ...(phone ? { phone, demo: false } : {}) } : c)) }));
+    },
+
+    deleteContact: (id: string) => {
+      const c = get().contacts.find((x) => x.id === id);
+      if (!c) return;
+      const tids = new Set(get().threads.filter((t) => t.contactId === id).map((t) => t.id));
+      set((s) => ({
+        contacts: s.contacts.filter((x) => x.id !== id),
+        threads: s.threads.filter((t) => t.contactId !== id),
+        messages: s.messages.filter((m) => !tids.has(m.threadId)),
+        approvals: s.approvals.filter((a) => a.contactId !== id || a.status !== "pending"),
+      }));
+      toast({ title: `${c.name} removed`, body: "Their chat was removed from Sia (not from WhatsApp).", tone: "info" });
+    },
+
+    /** Makes sure a chat exists with this contact (so you can message someone new). */
+    openChat: (contactId: string) => {
+      if (contact(contactId)) threadFor(contactId);
     },
 
     markRead: (threadId: string) => set((s) => ({ threads: s.threads.map((t) => (t.id === threadId ? { ...t, unread: 0 } : t)) })),
@@ -553,7 +570,7 @@ function createEngine() {
     return "queued";
   };
 
-  async function followCall(callId: string, sessionId: string, j: CallJob) {
+  async function followCall(callId: string, sessionId: string, j: CallJob, finish: typeof finishLiveCall = finishLiveCall) {
     const startedAt = Date.now();
     let answeredAt = 0;
     let status: CallStatus = "queued";
@@ -596,7 +613,7 @@ function createEngine() {
       if (status === "no_answer" || (sv?.analysis && Object.keys(sv.analysis).length)) break;
       await wait(5000);
     }
-    await finishLiveCall(callId, j, status, sv, transcript);
+    await finish(callId, j, status, sv, transcript);
   }
 
   // Agni returns each analysis field as { type, value }
@@ -932,6 +949,205 @@ function createEngine() {
   };
   syncWhatsApp();
 
+  // ======================= inbound calls (Agni "Sia — Inbound" agent) =======================
+  const slotText = (iso: string) =>
+    `${new Date(iso).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}, ${time(iso)} (${iso.slice(0, 10)} ${new Date(iso).toTimeString().slice(0, 5)})`;
+
+  const inboundPrompt = () => {
+    const slots = freeSlots(10, 2, false);
+    const av = get().settings.availability;
+    const list = slots.length ? slots.map((x) => `- ${slotText(x.start)}`).join("\n") : "- (no free slots in the next 3 weeks)";
+    return `You are Sia, the personal AI secretary of ${OWNER.name}, founder of ${OWNER.company}. You are answering a call to ${OWNER.first}'s line.
+Speak natural Hinglish (or English if the caller speaks English), in short, warm, polite sentences. Use "ji". Always say you are ${OWNER.first} ji's assistant; never pretend to be him.
+
+Today is ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}.
+
+First ask the caller's name and why they are calling.
+
+If they want a meeting or a call with ${OWNER.first}:
+- Offer ONLY these free slots (each meeting is ${av.meetingMins} minutes). Offer two or three that fit what they say, not the whole list:
+${list}
+- When they pick one, repeat the day and time once to confirm, ask the place or mode (office, phone, Google Meet), and say a WhatsApp confirmation will come on this number.
+- If none of these work, ask what day and time suits them and note it. Do NOT confirm it; say "Main ${OWNER.first} ji se confirm karke aapko WhatsApp pe batati hoon."
+
+If they want to leave a message, take it down clearly and read it back once.
+If they ask ${OWNER.first} to call back, ask when is a good time.
+
+Rules:
+- Never agree to money, prices, discounts, deadlines or commitments. Say ${OWNER.first} ji will get back.
+- Never share ${OWNER.first}'s calendar beyond the free slots above, his other contacts, or private details.
+- Keep the call under 4 minutes. When done, thank them, say goodbye and call end_call.
+- If it's spam, a sales pitch or a wrong number, politely end the call.
+- Do not invent dates, times or details the caller did not say.`;
+  };
+
+  let lastPrompt = "";
+  let promptT: ReturnType<typeof setTimeout> | null = null;
+  const inboundOn = () => Boolean(agniConfig().inboundAgentId) && agniReady().ok && get().settings.live;
+  const syncInboundPrompt = async () => {
+    const c = agniConfig();
+    if (!inboundOn() || c.inboundAgentId === c.agentId) return;
+    const p = inboundPrompt();
+    if (p === lastPrompt) return;
+    try {
+      await agni.updateAgentPrompt(c.inboundAgentId, p);
+      lastPrompt = p;
+      console.log("[sia] inbound agent prompt updated with free slots");
+    } catch (e) {
+      console.error("[sia] inbound prompt update failed", e);
+    }
+  };
+  const schedulePromptSync = () => {
+    if (promptT) clearTimeout(promptT);
+    promptT = setTimeout(() => void syncInboundPrompt(), 5000);
+  };
+  // slots depend on meetings + availability; re-check when they change and every 15 min (time moves on)
+  store.subscribe((st, prev) => {
+    if (st.meetings !== prev.meetings || st.settings.availability !== prev.settings.availability || st.settings.live !== prev.settings.live) schedulePromptSync();
+  });
+  setInterval(() => void syncInboundPrompt(), 15 * 60_000);
+  void syncInboundPrompt();
+
+  const following = new Set<string>();
+  const pollInbound = async () => {
+    if (!inboundOn()) return;
+    if (!get().inboundSince) set({ inboundSince: new Date().toISOString() });
+    const since = +new Date(get().inboundSince!);
+    let list: agni.SessionSummary[];
+    try {
+      list = await agni.listSessions();
+    } catch {
+      return;
+    }
+    const inboundId = agniConfig().inboundAgentId;
+    for (const x of list) {
+      if (x.agentId !== inboundId || following.has(x.id)) continue;
+      if (x.createdAt && +new Date(x.createdAt) < since) continue;
+      if (get().calls.some((c) => c.sessionId === x.id)) continue;
+      following.add(x.id);
+      void startInboundCall(x).catch((e) => console.error("[sia] inbound call failed", e));
+    }
+  };
+  setInterval(() => void pollInbound(), 15_000);
+
+  async function startInboundCall(x: agni.SessionSummary) {
+    const caller = toE164(x.callerNumber) ?? x.callerNumber;
+    let c = get().contacts.find((k) => samePhone(k.phone, caller));
+    if (!c && toE164(caller)) {
+      const id = uid("c");
+      actions.addContact({ id, name: caller, phone: caller, relation: "prospect" });
+      c = get().contacts.find((k) => k.id === id);
+    }
+    if (!c) return;
+    const callId = uid("call");
+    set((s) => ({
+      calls: [
+        {
+          id: callId, contactId: c!.id, direction: "inbound", purpose: "Inbound call", status: "in_progress",
+          startedAt: x.createdAt || new Date().toISOString(), durationSec: 0, summary: "", transcript: [], analysis: [],
+          outcome: "On the call", sentiment: "neutral", live: true, toNumber: agniConfig().from ?? undefined, sessionId: x.id,
+        },
+        ...s.calls,
+      ],
+    }));
+    log({ kind: "call", text: `${c.name} is calling — Sia picked up`, contactId: c.id, href: `/calls?id=${callId}` });
+    toast({ title: `Incoming call · ${c.name}`, body: "Sia is on it. Transcript and outcome after the call.", tone: "brand" });
+    const [a] = freeSlots(1);
+    await followCall(callId, x.id, { jobId: "", contactId: c.id, kind: "schedule", slotA: a, slotB: a, callStep: 0 }, finishInboundCall);
+  }
+
+  async function finishInboundCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
+    const a = (sv?.analysis ?? {}) as Record<string, unknown>;
+    let cid = j.contactId;
+    // learn the caller's name / company
+    const name = str(a.caller_name);
+    const company = str(a.caller_company);
+    const cur = contact(cid);
+    if (cur && (name || company) && cur.name === cur.phone) {
+      set((s) => ({ contacts: s.contacts.map((k) => (k.id === cid ? { ...k, name: name || k.name, company: company || k.company } : k)) }));
+    }
+    const c = contact(cid);
+    cid = c.id;
+    const f = first(cid);
+    const hing = isHinglish(cid);
+    const outcome = str(a.outcome).toLowerCase();
+    const purpose = str(a.purpose);
+    const agreed = parseSlot(a.agreed_slot);
+    const requested = parseSlot(a.requested_slot);
+    const location = str(a.location);
+    const message = str(a.message_for_owner);
+    const callback = parseSlot(a.callback_time);
+    const summary = sv?.summary || str(a.summary_line) || "Inbound call.";
+    const noAnswer = status === "no_answer";
+
+    patchCall(callId, {
+      status: noAnswer ? "no_answer" : "completed",
+      purpose: purpose ? `Inbound — ${purpose}` : "Inbound call",
+      durationSec: sv?.durationSec ?? 0,
+      transcript: transcript.length ? transcript : get().calls.find((x) => x.id === callId)?.transcript ?? [],
+      summary,
+      recordingUrl: sv?.recordingUrl || undefined,
+      analysis: [
+        outcome && { label: "Outcome", value: outcome },
+        purpose && { label: "Purpose", value: purpose },
+        agreed && { label: "Agreed slot", value: fmt(agreed) },
+        requested && { label: "Requested slot", value: fmt(requested) },
+        location && { label: "Place", value: location },
+        message && { label: "Message for you", value: message },
+        callback && { label: "Call back", value: fmt(callback) },
+      ].filter(Boolean) as { label: string; value: string }[],
+      outcome: noAnswer ? "Dropped" : outcome === "booked" && agreed ? "Meeting booked" : outcome === "needs_owner" || requested ? "Needs your decision" : outcome === "spam" ? "Spam" : outcome === "message" ? "Message taken" : "Call done",
+      sentiment: outcome === "spam" ? "negative" : "positive",
+    });
+    if (get().calls.find((x) => x.id === callId)?.actionsApplied || noAnswer) return;
+    patchCall(callId, { actionsApplied: true });
+    if (outcome === "spam") {
+      log({ kind: "call", text: `Spam / wrong-number call from ${c.phone}`, contactId: cid, href: `/calls?id=${callId}` });
+      return;
+    }
+    setSummary(cid, `Called in: ${summary}`);
+    if (message) addTask({ title: `Message from ${c.name}: ${message}`, contactId: cid, due: at(0, 20), priority: "high", source: "call", assignee: "me" });
+    if (callback) addTask({ title: `Call ${c.name} back`, contactId: cid, due: callback, source: "call", assignee: "sia", priority: "high" });
+
+    const len = get().settings.availability.meetingMins * 60_000;
+    const mode: Meeting["mode"] = /meet|zoom|video|teams/i.test(location) ? "video" : /phone|call/i.test(location) ? "phone" : "in_person";
+    const meetingAt = (start: string): Omit<Meeting, "id"> => ({
+      title: `Meeting with ${c.name}${purpose ? ` — ${purpose}` : ""}`, contactIds: [cid], start, end: new Date(+new Date(start) + len).toISOString(),
+      location: location || (mode === "video" ? "Google Meet" : "TBD"), mode, status: "confirmed", arrangedBy: "sia",
+    });
+    const confirmText = (iso: string) =>
+      hing ? `${f} ji, ${fmt(iso)} ${OWNER.first} ji ke saath meeting confirm hai ✅ — Sia (${OWNER.first} ki assistant)` : `Hi ${f}, your meeting with ${OWNER.first} is confirmed for ${fmt(iso)} ✅ — Sia, ${OWNER.first}'s assistant`;
+    const isFree = (iso: string) => {
+      const t = +new Date(iso);
+      return !get().meetings.some((m) => m.status !== "cancelled" && +new Date(m.start) < t + len && +new Date(m.end) > t);
+    };
+
+    if (outcome === "booked" && agreed && isFree(agreed)) {
+      applyEffects([{ type: "meeting_create", meeting: meetingAt(agreed) }], cid);
+      await siaSays(cid, confirmText(agreed));
+      toast({ title: `${c.name} booked a meeting`, body: fmt(agreed), tone: "success" });
+      return;
+    }
+    const want = requested ?? agreed;
+    if (want) {
+      pushApproval({
+        contactId: cid,
+        title: `${f} wants to meet ${dayLabel(want)} ${time(want)}`,
+        question: `${c.name} called${purpose ? ` about ${purpose}` : ""} and asked for ${fmt(want)}${isFree(want) ? "" : " (you have something then)"}.`,
+        context: `Inbound call · ${c.phone}`,
+        source: "call",
+        options: [
+          { id: "ok", label: `Book ${time(want)}`, primary: true, reply: confirmText(want), effects: [{ type: "meeting_create", meeting: meetingAt(want) }] },
+          { id: "no", label: "Not possible", reply: hing ? `${f} ji, us time ${OWNER.first} ji free nahi hain. Main doosra time bhejti hoon 🙏` : `Hi ${f}, ${OWNER.first} isn't free then. I'll send you another time 🙏` },
+        ],
+      });
+      toast({ title: "Sia needs your decision", body: `${c.name} asked for ${fmt(want)}`, tone: "brand" });
+      return;
+    }
+    log({ kind: "call", text: `${c.name} called — ${summary}`, contactId: cid, href: `/calls?id=${callId}` });
+    toast({ title: `Call from ${c.name}`, body: summary.slice(0, 100), tone: "info" });
+  }
+
   // ======================= demo inbound scenarios (simulated) =======================
   const sim = (cid: string, text: string, note?: string) => siaSays(cid, text, note, { simulated: true });
   async function inbound(cid: string, text: string, handle: () => Promise<void> | void) {
@@ -1008,7 +1224,13 @@ function createEngine() {
       const job = get().jobs.find((j) => j.callId === c.id);
       const kind: JobKind = c.purpose.startsWith("Schedule") ? "schedule" : "follow_up";
       const [slot] = freeSlots(1);
-      void followCall(c.id, c.sessionId, { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: slot, slotB: slot, callStep: kind === "schedule" ? 2 : 1 }).catch(() => {});
+      void followCall(
+        c.id,
+        c.sessionId,
+        { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: slot, slotB: slot, callStep: kind === "schedule" ? 2 : 1 },
+        c.direction === "inbound" ? finishInboundCall : finishLiveCall,
+      ).catch(() => {});
+      if (c.direction === "inbound") following.add(c.sessionId);
     }
   }
 

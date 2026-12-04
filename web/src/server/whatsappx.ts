@@ -1,6 +1,6 @@
 import { waxConfig } from "./config";
 
-// WhatsAppX (local-periskope) client: send a text, and listen to the
+// WhatsAppX (https://whatsappx.si) client: send a text, and listen to the
 // workspace's live event stream for new inbound messages.
 
 async function req<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {

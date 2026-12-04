@@ -1,5 +1,8 @@
 {
  "org": "0d23206b-d258-4c69-acc9-b6554770750b",
  "agent_id": "01a24077-7dfb-7078-9d4f-c77e362d0e51",
- "tool_id": "01a24077-7f53-76a1-af95-c02cb50b253f"
+ "tool_id": "01a24077-7f53-76a1-af95-c02cb50b253f",
+ "inbound_agent_id": "01a240ac-5e3a-7a92-9a9b-a8c345778fc3",
+ "inbound_tool_id": "01a240ac-5f43-788a-88fc-2ad5eef68d75",
+ "inbound_dispatch_rule_id": "01a240ac-7169-7da2-99dd-e4ade83397f0"
 }

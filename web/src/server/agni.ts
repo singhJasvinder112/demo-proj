@@ -3,9 +3,10 @@ import { agniConfig } from "./config";
 // Agni (voice) client. Only two kinds of calls are made with the key:
 //   POST /api/v1/calling/create-call   (places a call from Sia's agent)
 //   GET  /api/v1/calling/...           (reads that call back)
-// Nothing here creates, edits or deletes agents, numbers or org settings.
+//   PATCH /api/v1/agents/{id}             (ONLY the inbound agent's prompt, to keep free slots current)
+// Nothing else here creates, edits or deletes agents, numbers or org settings.
 
-async function req<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+async function req<T>(method: "GET" | "POST" | "PATCH", path: string, body?: unknown): Promise<T> {
   const c = agniConfig();
   const r = await fetch(c.base + path, {
     method,
@@ -96,4 +97,32 @@ export async function getTranscript(id: string): Promise<{ speaker: "sia" | "con
     out.push({ speaker: /assistant|agent|bot|ai/.test(role) ? "sia" : "contact", text });
   }
   return out;
+}
+
+/** Updates the prompt of Sia's own inbound agent (never any other agent). */
+export async function updateAgentPrompt(agentId: string, prompt: string): Promise<void> {
+  const c = agniConfig();
+  if (!agentId || agentId !== c.inboundAgentId || agentId === c.agentId) throw new Error("refusing to edit an agent that isn't Sia's inbound agent");
+  await req("PATCH", `/api/v1/agents/${encodeURIComponent(agentId)}`, { prompt });
+}
+
+export interface SessionSummary {
+  id: string;
+  agentId: string;
+  callerNumber: string;
+  channel: string;
+  status: string;
+  createdAt: string;
+}
+
+export async function listSessions(): Promise<SessionSummary[]> {
+  const res = await req<{ data?: { callSessions?: Obj[] } }>("GET", "/api/v1/calling/call-sessions?page=1&limit=20");
+  return (res.data?.callSessions ?? []).map((s) => ({
+    id: String(pick(s, "id") ?? ""),
+    agentId: String(pick(s, "agentId", "agent_id") ?? ""),
+    callerNumber: String(pick(s, "callerNumber", "caller_number") ?? ""),
+    channel: String(pick(s, "channel") ?? ""),
+    status: String(pick(s, "status") ?? ""),
+    createdAt: String(pick(s, "createdAt", "created_at") ?? ""),
+  }));
 }

@@ -3,9 +3,9 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, Hand, MessageCircle, Phone, Search, Send, Sparkles, Zap } from "lucide-react";
+import { CalendarDays, Hand, MessageCircle, MessageSquarePlus, Phone, Search, Send, Sparkles, UserPlus, Zap } from "lucide-react";
 import { useSia } from "@/lib/store";
-import { ago, cn, dayLabel, time } from "@/lib/utils";
+import { ago, cn, dayLabel, time, uid } from "@/lib/utils";
 import { AUTONOMY, Avatar, AutonomyBadge, Badge, Button, Card, Empty } from "@/components/ui";
 
 export function InboxPage() {
@@ -29,6 +29,34 @@ function Inbox() {
       .filter((x) => x.last && (!q || x.c.name.toLowerCase().includes(q.toLowerCase()) || x.last.text.toLowerCase().includes(q.toLowerCase())))
       .sort((a, b) => +new Date(b.last.at) - +new Date(a.last.at));
   }, [s.threads, s.messages, s.contacts, q]);
+
+  // people you can start a new chat with: contacts without a chat yet, or a brand-new number
+  const ql = q.trim().toLowerCase();
+  const qDigits = q.replace(/\D/g, "");
+  const withChat = new Set(threads.map((x) => x.c.id));
+  const others = ql
+    ? s.contacts.filter(
+        (c) =>
+          !withChat.has(c.id) &&
+          (`${c.name} ${c.company}`.toLowerCase().includes(ql) || (qDigits.length >= 3 && c.phone.replace(/\D/g, "").includes(qDigits))),
+      )
+    : [];
+  const phoneKnown = s.contacts.some((c) => qDigits.length >= 10 && c.phone.replace(/\D/g, "").endsWith(qDigits.slice(-10)));
+  const newNumber = qDigits.length >= 10 && !phoneKnown ? q.trim() : null;
+  const [newName, setNewName] = useState("");
+
+  const startWith = (cid: string) => {
+    s.openChat(cid);
+    setQ("");
+    router.replace(`/inbox?c=${cid}`);
+  };
+  const startNew = () => {
+    if (!newNumber) return;
+    const id = uid("c");
+    s.addContact({ id, name: newName.trim() || newNumber, phone: newNumber });
+    setTimeout(() => startWith(id), 300);
+    setNewName("");
+  };
 
   const selectedCid = params.get("c") ?? threads[0]?.c.id;
   const sel = s.threads.find((t) => t.contactId === selectedCid);
@@ -56,10 +84,11 @@ function Inbox() {
           <div className="p-3">
             <div className="flex items-center gap-2 rounded-xl bg-cream-100 px-3">
               <Search size={14} className="text-ink-400" />
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats" className="h-9 flex-1 bg-transparent text-sm outline-none" />
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats, contacts or type a number" className="h-9 min-w-0 flex-1 bg-transparent text-sm outline-none" />
             </div>
           </div>
           <ul className="scroll-thin flex-1 overflow-y-auto px-2 pb-2">
+            {ql && threads.length > 0 && <li className="px-2.5 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-400">Chats</li>}
             {threads.map(({ t, last, c }) => (
               <li key={t.id}>
                 <button
@@ -95,11 +124,55 @@ function Inbox() {
                 </button>
               </li>
             ))}
+            {others.length > 0 && <li className="px-2.5 pt-3 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-400">Contacts</li>}
+            {others.map((c) => (
+              <li key={c.id}>
+                <button onClick={() => startWith(c.id)} className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left hover:bg-cream-100 cursor-pointer">
+                  <Avatar contact={c} size={38} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13.5px] font-semibold text-ink-900">{c.name}</p>
+                    <p className="truncate text-xs text-ink-500">{[c.company, c.phone].filter(Boolean).join(" · ")}</p>
+                  </div>
+                  <MessageSquarePlus size={15} className="shrink-0 text-brand-500" />
+                </button>
+              </li>
+            ))}
+            {newNumber && (
+              <li className="mt-2 rounded-xl border border-dashed border-brand-300 bg-brand-50/60 p-3">
+                <p className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink-900">
+                  <UserPlus size={14} className="text-brand-600" /> New chat with {newNumber}
+                </p>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    startNew();
+                  }}
+                  className="mt-2 flex gap-1.5"
+                >
+                  <input
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Name (optional)"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-white px-2 text-xs outline-none focus:border-brand-400"
+                  />
+                  <Button type="submit" size="sm" variant="primary">
+                    Start chat
+                  </Button>
+                </form>
+              </li>
+            )}
+            {ql && !threads.length && !others.length && !newNumber && (
+              <li className="px-3 py-6 text-center text-xs text-ink-400">No one found. Type a full 10-digit number to start a new chat.</li>
+            )}
           </ul>
         </div>
 
         {/* conversation */}
-        {sel && contact ? <Conversation threadId={sel.id} /> : <Empty icon={<MessageCircle size={20} />} title="Pick a chat" />}
+        {sel && contact ? (
+          <Conversation threadId={sel.id} />
+        ) : (
+          <Empty icon={<MessageCircle size={20} />} title={contact ? "Opening chat…" : "Pick a chat"} />
+        )}
 
         {/* context */}
         {sel && contact && (
@@ -107,9 +180,7 @@ function Inbox() {
             <div className="flex flex-col items-center text-center">
               <Avatar contact={contact} size={64} />
               <p className="mt-3 font-display text-lg font-semibold text-ink-900">{contact.name}</p>
-              <p className="text-xs text-ink-500">
-                {contact.role} · {contact.company}
-              </p>
+              {(contact.role || contact.company) && <p className="text-xs text-ink-500">{[contact.role, contact.company].filter(Boolean).join(" · ")}</p>}
               <p className="mt-1 text-xs text-ink-400">{contact.phone}</p>
             </div>
             <div className="mt-5 rounded-2xl border border-brand-200 bg-white p-3.5">

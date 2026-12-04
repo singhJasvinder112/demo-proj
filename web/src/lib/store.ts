@@ -42,6 +42,8 @@ interface State extends Data {
   addContact: (c: Pick<Contact, "name" | "phone"> & Partial<Contact>) => void;
   updateContact: (id: string, p: Partial<Contact>) => void;
   markRead: (threadId: string) => void;
+  openChat: (contactId: string) => void;
+  deleteContact: (id: string) => void;
   toggleTakeover: (threadId: string) => void;
   sendOwnerMessage: (threadId: string, text: string) => void;
   answerApproval: (id: string, optionId: string | null, customText?: string) => void;
@@ -90,6 +92,8 @@ export const useSia = create<State>()((set, get) => ({
   setAutonomy: (cid, a) => act("setAutonomy", cid, a),
   addContact: (c) => act("addContact", c),
   updateContact: (id, p) => act("updateContact", id, p),
+  openChat: (cid) => act("openChat", cid),
+  deleteContact: (id) => act("deleteContact", id),
   markRead: (tid) => {
     if (!get().threads.find((t) => t.id === tid)?.unread) return;
     set((s) => ({ threads: s.threads.map((t) => (t.id === tid ? { ...t, unread: 0 } : t)) }));
