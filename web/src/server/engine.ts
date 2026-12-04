@@ -39,7 +39,8 @@ export interface Data {
 export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId" | "inboundSince"> & { integrations: Integrations };
 export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: Toast };
 
-const DATA_DIR = path.join(process.cwd(), "data");
+// Vercel's filesystem is read-only except /tmp (and /tmp isn't shared or kept): use a database there for real persistence.
+const DATA_DIR = process.env.SIA_DATA_DIR || (process.env.VERCEL ? "/tmp/sia" : path.join(process.cwd(), "data"));
 const DATA_FILE = path.join(DATA_DIR, "sia.json");
 
 function seed(): Data {
@@ -118,10 +119,14 @@ function createEngine() {
     schedulePush();
     if (saveT) clearTimeout(saveT);
     saveT = setTimeout(() => {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = DATA_FILE + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify(get()));
-      fs.renameSync(tmp, DATA_FILE);
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        const tmp = DATA_FILE + ".tmp";
+        fs.writeFileSync(tmp, JSON.stringify(get()));
+        fs.renameSync(tmp, DATA_FILE);
+      } catch (e) {
+        console.error("[sia] could not save state", e);
+      }
     }, 300);
   });
 
@@ -319,6 +324,20 @@ function createEngine() {
         approvals: s.approvals.filter((a) => a.contactId !== id || a.status !== "pending"),
       }));
       toast({ title: `${c.name} removed`, body: "Their chat was removed from Sia (not from WhatsApp).", tone: "info" });
+    },
+
+    /** Sia sends a WhatsApp message now because the owner asked her to. Resolves with the delivery result. */
+    siaSend: async (contactId: string, text: string): Promise<string> => {
+      const c = get().contacts.find((x) => x.id === contactId);
+      if (!c) return "ERROR: unknown contact";
+      if (!get().settings.siaActive) return "NOT SENT: Sia is paused (kill switch)";
+      if (!text.trim()) return "ERROR: empty message";
+      await siaSays(contactId, text.trim(), "Sent on your instruction");
+      const tid = threadFor(contactId).id;
+      const m = [...get().messages].reverse().find((x) => x.threadId === tid && x.from === "sia");
+      log({ kind: "whatsapp", text: `Messaged ${c.name} on your instruction`, contactId, href: `/inbox?c=${contactId}` });
+      if (!liveWa()) return "SIMULATED: added to the chat in Sia, but real WhatsApp is not connected on this server";
+      return m?.delivery === "sent" ? `SENT on WhatsApp${routeTo(c).redirected ? ` (test mode: delivered to the test phone ${testPhone().e164})` : ""}` : `FAILED: ${m?.note ?? "not delivered"}`;
     },
 
     /** Makes sure a chat exists with this contact (so you can message someone new). */
@@ -1247,7 +1266,7 @@ Rules:
     dispatch: (name: string, args: unknown[]) => {
       const fn = (actions as Record<string, (...a: unknown[]) => unknown>)[name];
       if (typeof fn !== "function") throw new Error(`unknown action ${name}`);
-      fn(...args);
+      return fn(...args);
     },
     syncWhatsApp,
     /** inbound WhatsApp from the webhook (deduped with the live stream by message id) */

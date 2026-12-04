@@ -68,10 +68,9 @@ export function AskPage() {
     // commands are executed locally (they change state); questions may go to OpenAI
     let text = local.text;
     let via: Turn["via"] = "local";
-    if (local.command) {
-      store.startJob(local.command.contactId, local.command.kind, local.command.note);
-      await new Promise((r) => setTimeout(r, 500));
-    } else if (llm) {
+    let handled = false;
+    if (llm) {
+      // OpenAI understands the question and can act (send WhatsApp, start jobs, add tasks)
       try {
         const r = await fetch("/api/ask", {
           method: "POST",
@@ -85,10 +84,13 @@ export function AskPage() {
         if (r.status === 200) {
           text = (await r.json()).answer || text;
           via = "claude";
+          handled = true;
         }
       } catch {}
-    } else {
-      await new Promise((r) => setTimeout(r, 650));
+    }
+    if (!handled) {
+      if (local.command) store.startJob(local.command.contactId, local.command.kind, local.command.note);
+      await new Promise((r) => setTimeout(r, local.command ? 500 : 650));
     }
     setTurns((t) => [...t, { id: crypto.randomUUID(), role: "sia", text, sources: local.sources, via }]);
     setThinking(false);
