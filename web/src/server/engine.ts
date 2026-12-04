@@ -5,7 +5,6 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import Anthropic from "@anthropic-ai/sdk";
 import { createStore } from "zustand/vanilla";
 import { buildDemo, contacts as seedContacts, defaultSettings } from "@/lib/demo-data";
 import type {
@@ -16,6 +15,7 @@ import { at, dayLabel, OWNER, time, uid } from "@/lib/utils";
 import { agniConfig, agniReady, routeTo, samePhone, testPhone, toE164, waxReady } from "./config";
 import * as agni from "./agni";
 import * as wax from "./whatsappx";
+import { complete, llmEnabled, llmModel } from "./llm";
 
 export type JobKind = "schedule" | "follow_up" | "reminder";
 
@@ -95,7 +95,8 @@ function createEngine() {
       agni: { ready: a.ok, reason: a.reason, from: c.from, agentId: c.agentId },
       whatsapp: { ready: w.ok, reason: w.reason, connected: wa.connected, error: wa.error },
       testPhone: testPhone(),
-      llm: Boolean(process.env.ANTHROPIC_API_KEY),
+      llm: llmEnabled(),
+      llmModel: llmEnabled() ? llmModel() : undefined,
     };
   };
   const snapshot = (): Snapshot => {
@@ -851,18 +852,21 @@ function createEngine() {
     const fallback = isHinglish(contactId)
       ? `${f} ji, message mil gaya 🙏 Main ${OWNER.first} ji ko bata deti hoon aur jaldi aapko update karti hoon. — Sia`
       : `Hi ${f}, got your message 🙏 I'll pass it to ${OWNER.first} and get back to you shortly. — Sia`;
-    if (!process.env.ANTHROPIC_API_KEY) return fallback;
+    if (!llmEnabled()) return fallback;
     try {
       const tid = threadFor(contactId).id;
       const recent = get().messages.filter((m) => m.threadId === tid).slice(-10)
         .map((m) => `${m.from === "contact" ? c.name : m.from === "sia" ? "Sia" : OWNER.first}: ${m.text}`).join("\n");
-      const res = await new Anthropic().messages.create({
-        model: "claude-opus-5-5",
-        max_tokens: 400,
-        system: `You are Sia, the WhatsApp assistant of ${OWNER.name} (${OWNER.company}). Write ONE short WhatsApp reply to ${c.name} in their language (${c.language}). Be warm and brief. Never agree to prices, money, deadlines or commitments, and never confirm a new meeting time yourself: say you'll check with ${OWNER.first} and get back. Output only the message text.`,
-        messages: [{ role: "user", content: `Facts about ${c.name}: ${c.facts.join("; ") || "none"}\n\nRecent chat:\n${recent}\n\nNew message from ${c.name}: ${text}` }],
-      });
-      const out = res.content.map((b) => (b.type === "text" ? b.text : "")).join("").trim();
+      const out = await complete(
+        [
+          {
+            role: "system",
+            content: `You are Sia, the WhatsApp assistant of ${OWNER.name} (${OWNER.company}). Write ONE short WhatsApp reply to ${c.name} in their language (${c.language}). Be warm and brief. Never agree to prices, money, deadlines or commitments, and never confirm a new meeting time yourself: say you'll check with ${OWNER.first} and get back. Output only the message text.`,
+          },
+          { role: "user", content: `Facts about ${c.name}: ${c.facts.join("; ") || "none"}\n\nRecent chat:\n${recent}\n\nNew message from ${c.name}: ${text}` },
+        ],
+        { maxTokens: 300, temperature: 0.5 },
+      );
       return out || fallback;
     } catch {
       return fallback;

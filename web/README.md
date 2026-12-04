@@ -9,7 +9,7 @@ npm install
 npm run dev        # http://localhost:3000
 ```
 
-Optional: put `ANTHROPIC_API_KEY` in `.env.local` and "Ask Sia" answers with Claude (`claude-opus-5-5`), grounded in the demo data. Without a key, a built-in local engine answers. It understands Hinglish questions too.
+Optional: put `OPENAI_API_KEY` in `.env.local` and "Ask Sia" answers with OpenAI, grounded in your data. Without a key, a built-in local engine answers. It understands Hinglish questions too.
 
 ## What to try
 
@@ -34,7 +34,7 @@ Fill in `.env.local` (template: `.env.example`) and restart the server. **Settin
 | `AGNI_API_KEY`, `AGNI_AGENT_ID`, `AGNI_CALLER_E164` | Real calls from Sia's agent (DemoAMM org). The app reads transcript, recording and post-call analysis back, then books the meeting, asks you, or adds tasks. |
 | `WHATSAPPX_API_KEY` (scope "write") | Real WhatsApp sends, plus live inbound messages over WhatsAppX's event stream. |
 | `SIA_TEST_PHONE` | Safety. While set, every real call and message goes **only** to this number, whichever contact you pick. If the value isn't a valid phone, nothing real goes out. |
-| `ANTHROPIC_API_KEY` | Claude writes WhatsApp replies and answers in Ask Sia. Without it, Sia uses templates and the local Q&A engine. |
+| `OPENAI_API_KEY` (optional `OPENAI_MODEL`, default gpt-4o-mini) | OpenAI writes WhatsApp replies and answers in Ask Sia. Without it, Sia uses templates and the local Q&A engine. |
 
 Seeded demo contacts are never dialled on their own (fake) numbers. Add real people under **Contacts → Add contact**.
 
@@ -46,6 +46,6 @@ Seeded demo contacts are never dialled on their own (fake) numbers. Add real peo
 - `src/app/api/{state,stream,action}`: snapshot, live updates (SSE) and actions.
 - `src/lib/store.ts`: the browser's live mirror of the server state.
 - `src/lib/ask-engine.ts`: the local Q&A and command parser for Ask Sia.
-- `src/app/api/ask/route.ts`: the optional Claude mode.
+- `src/app/api/ask/route.ts` + `src/server/llm.ts`: the optional OpenAI mode.
 - `src/app/(app)/*`: the app screens. Each `page.tsx` is a thin wrapper and the screen itself is in `View.tsx`.
 - `src/app/features`: the features page. Its diagrams are in `src/components/features/Diagrams.tsx`.

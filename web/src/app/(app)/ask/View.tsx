@@ -65,7 +65,7 @@ export function AskPage() {
     };
     const local: Answer = localAnswer(q, snap);
 
-    // commands are executed locally (they change state); questions may go to Claude
+    // commands are executed locally (they change state); questions may go to OpenAI
     let text = local.text;
     let via: Turn["via"] = "local";
     if (local.command) {
@@ -151,7 +151,7 @@ export function AskPage() {
                         })}
                         {t.via === "claude" && (
                           <span className="inline-flex items-center gap-1 text-[11px] text-ink-400">
-                            <Cpu size={11} /> Claude
+                            <Cpu size={11} /> OpenAI
                           </span>
                         )}
                       </div>
@@ -219,7 +219,7 @@ export function AskPage() {
           </button>
         </form>
         <p className="mt-2 text-center text-[11px] text-ink-400">
-          {llm ? "Answers by Claude, grounded in your data · commands run by Sia" : "Demo mode · answers from Sia's local memory engine (set ANTHROPIC_API_KEY for Claude)"}
+          {llm ? "Answers by OpenAI, grounded in your data · commands run by Sia" : "Demo mode · answers from Sia's local memory engine (set OPENAI_API_KEY for AI answers)"}
         </p>
       </div>
     </div>

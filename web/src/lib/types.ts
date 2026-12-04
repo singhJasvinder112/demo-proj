@@ -182,4 +182,5 @@ export interface Integrations {
   whatsapp: { ready: boolean; reason?: string; connected: boolean; error?: string };
   testPhone: { set: boolean; e164: string | null };
   llm: boolean;
+  llmModel?: string;
 }
