@@ -258,7 +258,7 @@ export default function FeaturesPage() {
       </Section>
 
       {/* INTEGRATIONS */}
-      <Section eyebrow="Built on your stack" title="Plugs into what you already run" desc="WhatsApp through your self-hosted WhatsAppX, voice through Agni, scheduling through Google Calendar, and OpenAI as the brain.">
+      <Section eyebrow="Built on your stack" title="Plugs into what you already run" desc="WhatsApp through your self-hosted WhatsAppX, voice through Agni, scheduling through Google Calendar, and an AI brain that understands every chat and call.">
         <IntegrationHub />
       </Section>
 
@@ -316,7 +316,7 @@ export default function FeaturesPage() {
               </Link>
             </div>
           </div>
-          <p className="mt-8 text-center text-xs text-ink-400">Sia · AI Secretary demo · built on WhatsAppX, Agni & OpenAI</p>
+          <p className="mt-8 text-center text-xs text-ink-400">Sia · AI Secretary demo · built on WhatsAppX & Agni</p>
         </div>
       </section>
     </div>

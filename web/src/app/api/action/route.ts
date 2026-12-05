@@ -2,7 +2,7 @@ import { engine } from "@/server/engine";
 
 const ALLOWED = new Set([
   "reset", "toggleSia", "updateSettings", "setAutonomy", "addContact", "updateContact", "markRead", "openChat", "deleteContact", "toggleTakeover",
-  "sendOwnerMessage", "answerApproval", "addTask", "setTaskStatus", "deleteTask", "startJob", "simulateIncoming", "resyncCall",
+  "sendOwnerMessage", "answerApproval", "addTask", "setTaskStatus", "deleteTask", "startJob", "simulateIncoming", "resyncCall", "saveChat", "deleteChat",
 ]);
 
 export async function POST(req: Request) {

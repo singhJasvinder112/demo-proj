@@ -7,7 +7,7 @@
 
 import { create } from "zustand";
 import type {
-  Activity, Approval, Autonomy, Call, Contact, Integrations, Job, Meeting, Message, Settings, Task, TaskStatus, Thread, Toast,
+  Activity, Approval, AskChat, AskTurn, Autonomy, Call, Contact, Integrations, Job, Meeting, Message, Settings, Task, TaskStatus, Thread, Toast,
 } from "./types";
 import { uid } from "./utils";
 
@@ -25,6 +25,7 @@ interface Data {
   jobs: Job[];
   settings: Settings;
   scenarioIdx: number;
+  chats: AskChat[];
   integrations: Integrations;
 }
 
@@ -53,6 +54,8 @@ interface State extends Data {
   startJob: (contactId: string, kind: JobKind, note?: string) => string | null;
   simulateIncoming: () => void;
   resyncCall: (callId: string) => void;
+  saveChat: (id: string, turns: AskTurn[]) => void;
+  deleteChat: (id: string) => void;
 }
 
 const empty: Data = {
@@ -63,6 +66,7 @@ const empty: Data = {
     availability: { days: [1, 2, 3, 4, 5, 6], windows: [{ start: "11:00", end: "13:00" }], meetingMins: 60, bufferMins: 15, minNoticeHours: 24 },
   },
   scenarioIdx: 0,
+  chats: [],
   integrations: { agni: { ready: false }, whatsapp: { ready: false, connected: false }, testPhone: { set: false, e164: null }, llm: false },
 };
 
@@ -122,6 +126,8 @@ export const useSia = create<State>()((set, get) => ({
   },
   simulateIncoming: () => act("simulateIncoming"),
   resyncCall: (id) => act("resyncCall", id),
+  saveChat: (id, turns) => act("saveChat", id, turns),
+  deleteChat: (id) => act("deleteChat", id),
 }));
 
 /** Loads the server state and keeps it live. Returns a stop function. */

@@ -146,11 +146,11 @@ export function SettingsPage() {
               />
               <Integration
                 icon={Cpu}
-                name="OpenAI"
+                name="AI brain"
                 desc="Writes WhatsApp replies and answers your questions in Ask Sia."
                 ok={ig.llm}
                 status={ig.llm ? "Live" : "Built-in rules"}
-                detail={ig.llm ? ig.llmModel : "OPENAI_API_KEY not set: Sia uses templates and the local Q&A engine"}
+                detail={ig.llm ? "Connected" : "Not connected: Sia uses templates and the local Q&A engine"}
               />
               <Integration icon={CalendarDays} name="Google Calendar" desc="Free/busy, create & update events, send invites." ok={false} status="Next step" detail="Sia's own calendar for now" />
             </div>

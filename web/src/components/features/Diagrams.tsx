@@ -128,7 +128,7 @@ export function ArchitectureDiagram() {
             </span>
             <div>
               <p className="font-display text-lg font-semibold">Sia&apos;s brain</p>
-              <p className="text-[11px] text-ink-400">OpenAI + memory + rules</p>
+              <p className="text-[11px] text-ink-400">AI + memory + rules</p>
             </div>
           </div>
           <div className="space-y-2">
@@ -435,7 +435,7 @@ export function IntegrationHub() {
     { name: "WhatsAppX", sub: "WhatsApp on your number", icon: MessageCircle },
     { name: "Agni", sub: "AI voice calls", icon: Phone },
     { name: "Google Calendar", sub: "Slots & invites", icon: CalendarDays },
-    { name: "OpenAI", sub: "Reasoning & language", icon: Brain },
+    { name: "AI brain", sub: "Reasoning & language", icon: Brain },
   ];
   return (
     <div className="grid items-center gap-4 md:grid-cols-[1fr_auto_1fr]">

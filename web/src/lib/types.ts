@@ -184,3 +184,20 @@ export interface Integrations {
   llm: boolean;
   llmModel?: string;
 }
+
+export interface AskTurn {
+  id: string;
+  role: "user" | "sia";
+  text: string;
+  at?: string;
+  via?: "claude" | "local";
+  voice?: boolean;
+  chip?: boolean;
+}
+
+export interface AskChat {
+  id: string;
+  title: string;
+  updatedAt: string;
+  turns: AskTurn[];
+}

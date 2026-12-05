@@ -9,7 +9,7 @@ import { createStore } from "zustand/vanilla";
 import { buildDemo, contacts as seedContacts, defaultSettings } from "@/lib/demo-data";
 import type {
   Activity, Approval, Autonomy, Call, CallStatus, Contact, Effect, Integrations, Job, Meeting, Message,
-  Settings, Task, TaskStatus, Thread, Toast, TranscriptLine,
+  Settings, Task, TaskStatus, Thread, Toast, TranscriptLine, AskTurn, AskChat,
 } from "@/lib/types";
 import { at, dayLabel, OWNER, time, uid } from "@/lib/utils";
 import { agniConfig, agniReady, routeTo, samePhone, testPhone, toE164, waxReady } from "./config";
@@ -32,6 +32,7 @@ export interface Data {
   settings: Settings;
   scenarioIdx: number;
   lastRoutedContactId?: string; // test mode: whose conversation the test phone stands in for
+  chats: AskChat[]; // Ask Sia chat sessions
   seenWa: string[]; // dedupe of inbound WhatsApp message ids
   inboundSince?: string; // inbound calls before this aren't imported
 }
@@ -43,25 +44,59 @@ export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: 
 const DATA_DIR = process.env.SIA_DATA_DIR || (process.env.VERCEL ? "/tmp/sia" : path.join(process.cwd(), "data"));
 const DATA_FILE = path.join(DATA_DIR, "sia.json");
 
+function sampleAsk(): AskTurn[] {
+  const t = (mins: number) => new Date(Date.now() - mins * 60_000).toISOString();
+  const rows: [AskTurn["role"], string, number][] = [
+    ["user", "Kal ki meetings?", 42],
+    ["sia", "Kal ki meetings:\n\n1. **Deep work block**, 9:30–11:30 am (in-person, confirmed)\n2. **Fleet quote review with Amit Verma**, 12:00–12:30 pm (phone call, proposed by Sia)\n\nKoi change karna ho to bolo.", 41],
+    ["user", "aaj jassi ke saath kb meet kr sakte ha ?", 30],
+    ["sia", "Aaj ke free slots (aapki availability ke hisaab se):\n\n- **3:00 pm – 4:00 pm** (aaj ka next slot)\n\nKal ya kisi aur din bhi rakh sakte hain. Kab rakhun?", 29],
+    ["user", "aaj ki meeting book krdo jassi ke saath", 25],
+    ["sia", "Jassi ke saath aaj **3:00 pm** ka slot book karne ke liye main unhe call karun ya WhatsApp bhejun? Aap bolo, main confirm karke kar deti hoon.", 24],
+    ["user", "kiske saath ha meeting ?", 15],
+    ["sia", "Aaj 3:00–4:00 pm **jassi** ke saath meeting hai (in-person, confirmed, Sia ne arrange ki).", 14],
+    ["user", "kab ki ye meeting book and kase kri thi via call or whatsapp ?", 10],
+    ["sia", "Ye meeting **call** ke zariye book hui thi. Sia ne jassi ko call kiya, unhone 3:00 pm ka slot accept kiya aur meeting confirm ho gayi. Call ka summary aur recording Calls page par hai.", 9],
+    ["user", "okay kal ki meet ke liye boldo jassi ko", 4],
+    ["sia", "Jassi ko WhatsApp par message bhej diya: \"Jassi ji, kal ki meeting ke liye confirm kar dijiye.\" Unka reply aate hi main yahin bata dungi.", 3],
+  ];
+  return rows.map(([role, text, m], i) => ({ id: `sample_${i}`, role, text, at: t(m), via: role === "sia" ? "claude" : undefined }));
+}
+
+const chatTitle = (turns: AskTurn[]) => {
+  const q = turns.find((x) => x.role === "user" && x.text.trim())?.text.trim() ?? "New chat";
+  return q.length > 48 ? q.slice(0, 47) + "…" : q;
+};
+
+const legacyAsk = (d: Data) => ((d as Data & { ask?: AskTurn[] }).ask ?? []);
+
+function sampleChat(): AskChat {
+  const turns = sampleAsk();
+  return { id: "chat_sample", title: "Jassi ke saath meeting", updatedAt: turns[turns.length - 1].at ?? new Date().toISOString(), turns };
+}
+
 function seed(): Data {
   return {
     contacts: seedContacts.map((c) => ({ ...c, demo: true })),
     ...buildDemo(),
     settings: defaultSettings,
     scenarioIdx: 0,
+    chats: [sampleChat()],
     seenWa: [],
   };
 }
 
 function load(): Data {
   try {
-    const d = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) as Data;
+    // older builds could persist "[object Object]" for structured Agni fields; drop that text on load
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, "utf8").replace(/\[object Object\](,? ?)/g, "")) as Data;
     // nothing survives a restart mid-flight: settle running jobs / calls
     return {
       ...seed(),
       ...d,
       settings: { ...defaultSettings, ...d.settings, availability: { ...defaultSettings.availability, ...d.settings?.availability } },
       seenWa: d.seenWa ?? [],
+      chats: d.chats ?? [legacyAsk(d).length ? { id: uid("chat"), title: chatTitle(legacyAsk(d)), updatedAt: new Date().toISOString(), turns: legacyAsk(d) } : sampleChat()],
       jobs: d.jobs.map((j) => (j.status === "running" ? { ...j, status: "done", steps: j.steps.map((x) => ({ ...x, status: "done" })) } : j)),
       calls: d.calls.map((c) =>
         c.status === "completed" || c.status === "no_answer" ? c : c.live && c.sessionId ? c : { ...c, status: "no_answer", outcome: "Interrupted" },
@@ -269,6 +304,21 @@ function createEngine() {
       set({ ...seed(), settings: { ...defaultSettings, live: get().settings.live } });
       toast({ title: "Demo data restored", tone: "info" });
     },
+
+    saveChat: (id: string, turns: AskTurn[]) => {
+      const clean = (Array.isArray(turns) ? turns : [])
+        .filter((x) => x && typeof x.id === "string" && (x.role === "user" || x.role === "sia") && typeof x.text === "string" && x.text.trim())
+        .slice(-200)
+        .map((x) => ({ id: x.id, role: x.role, text: x.text.slice(0, 8000), at: x.at ?? new Date().toISOString(), via: x.via, voice: x.voice, chip: x.chip }));
+      if (typeof id !== "string" || !id) return;
+      set((s) => {
+        const rest = s.chats.filter((c) => c.id !== id);
+        if (!clean.length) return { chats: rest };
+        return { chats: [{ id, title: chatTitle(clean), updatedAt: new Date().toISOString(), turns: clean }, ...rest].slice(0, 50) };
+      });
+    },
+
+    deleteChat: (id: string) => set((s) => ({ chats: s.chats.filter((c) => c.id !== id) })),
 
     toggleSia: () => {
       const on = !get().settings.siaActive;
@@ -563,7 +613,7 @@ function createEngine() {
         {
           owner_name: OWNER.name,
           contact_name: c.name,
-          today: new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" }),
+          today: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "numeric", minute: "2-digit", hour12: true }) + " IST",
           purpose: kind === "schedule" ? "schedule_meeting" : "follow_up",
           goal: kind === "schedule" ? `Fix a meeting with ${c.name}${note ? ` about ${note}` : ""}` : note ? `Get an update on: ${note}` : "Get an update on where things stand",
           context: [c.company && `${c.name} is ${c.role ? `${c.role} at ` : "from "}${c.company}.`, facts].filter(Boolean).join(" ") || "No extra context.",
@@ -649,6 +699,14 @@ function createEngine() {
     return isNaN(+d) ? null : d.toISOString();
   };
 
+  // The voice agent sometimes echoes the current (UTC) clock as the callback time. A callback in the past
+  // (or within minutes) can't be real, so fall back to tomorrow 11:00 IST instead of a bogus early-morning task.
+  const parseCallback = (v: unknown): string | null => {
+    if (!str(v)) return null;
+    const t = parseSlot(v);
+    return t && +new Date(t) > Date.now() + 10 * 60_000 ? t : at(1, 11);
+  };
+
   async function finishLiveCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
     const { jobId, contactId, kind, note, slotA, callStep } = j;
     const c = contact(contactId);
@@ -661,7 +719,7 @@ function createEngine() {
     const location = str(a.location);
     const question = str(a.question_for_owner);
     const promises = str(a.promises);
-    const callback = parseSlot(a.callback_time);
+    const callback = parseCallback(a.callback_time);
     const summary = sv?.summary || str(a.summary_line) || (status === "no_answer" ? `${c.name} didn't pick up.` : "Call finished.");
 
     const analysis = [
@@ -1099,7 +1157,7 @@ Rules:
     const requested = parseSlot(a.requested_slot);
     const location = str(a.location);
     const message = str(a.message_for_owner);
-    const callback = parseSlot(a.callback_time);
+    const callback = parseCallback(a.callback_time);
     const summary = sv?.summary || str(a.summary_line) || "Inbound call.";
     const noAnswer = status === "no_answer";
 
@@ -1269,6 +1327,8 @@ Rules:
       return fn(...args);
     },
     syncWhatsApp,
+    /** free meeting slots inside the owner's availability */
+    freeSlots: (n: number) => freeSlots(n, 2, false),
     /** inbound WhatsApp from the webhook (deduped with the live stream by message id) */
     ingestWhatsApp: (m: wax.Inbound) => onInbound(m),
   };
