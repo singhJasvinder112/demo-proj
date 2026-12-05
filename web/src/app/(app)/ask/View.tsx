@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, CalendarDays, CheckSquare, MessageCircle, Mic, MicOff, Phone, PhoneOff, ShieldCheck, Sparkles, History, Plus, Trash2 } from "lucide-react";
 import { useSia } from "@/lib/store";
 import { localAnswer, type Answer, type Snapshot, type Source } from "@/lib/ask-engine";
-import { OWNER, cn } from "@/lib/utils";
+import { OWNER, TZ, cn } from "@/lib/utils";
 import { useAgniCall } from "@/lib/agnicall";
 import { useVoiceCall, type VoiceLine, type VoiceState } from "@/lib/voice";
 import { Waveform } from "@/components/LiveCall";
@@ -58,14 +58,31 @@ export function AskPage() {
       if (i >= 0) return l.text ? t.map((x, j) => (j === i ? { ...x, text: l.text } : x)) : t;
       return [...t, { id: l.id, role: l.role, text: l.text, voice: true }];
     });
+  const [pending, setPending] = useState<{ what: string; done: (ok: boolean) => void } | null>(null);
   const voice = useVoiceCall({
+    confirm: (what) => new Promise<boolean>((done) => setPending({ what, done })),
     onLine,
     onAction: (a) => setTurns((t) => [...t, { id: crypto.randomUUID(), role: "sia", text: a, voice: true, chip: true }]),
   });
+  useEffect(() => {
+    if (!voice.live && pending) {
+      pending.done(false);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPending(null);
+    }
+  }, [voice.live, pending]);
   const agniCall = useAgniCall({
     onLine,
-    onEnded: (lines) =>
-      setTurns((t) => [...t, ...lines.map((l) => ({ id: crypto.randomUUID(), role: (l.speaker === "sia" ? "sia" : "user") as "sia" | "user", text: l.text, voice: true }))]),
+    onEnded: (lines, replaceIds) => {
+      const mapped = lines.map((l) => ({ id: crypto.randomUUID(), role: (l.speaker === "sia" ? "sia" : "user") as "sia" | "user", text: l.text, voice: true }));
+      const swap = (t: Turn[]) => [...t.filter((x) => !replaceIds.includes(x.id)), ...mapped];
+      if (agniChat.current === chatIdRef.current) setTurns(swap);
+      else {
+        // the owner moved to another chat meanwhile: file the transcript where the call happened
+        const old = useSia.getState().chats.find((c) => c.id === agniChat.current);
+        store.saveChat(agniChat.current, swap((old?.turns ?? []) as Turn[]) as never);
+      }
+    },
   });
   const av = agniCall.live ? agniCall : voice; // whichever call is running
   const anyLive = voice.live || agniCall.live;
@@ -74,6 +91,11 @@ export function AskPage() {
   // chat sessions live on the server: open the latest once, save every change
   const [chatId, setChatId] = useState(() => crypto.randomUUID());
   const [showHistory, setShowHistory] = useState(false);
+  const chatIdRef = useRef(chatId);
+  const agniChat = useRef(chatId); // the chat an Agni call was started in
+  useEffect(() => {
+    chatIdRef.current = chatId;
+  }, [chatId]);
   const hydrated = useRef(false);
   useEffect(() => {
     if (hydrated.current || !store.ready) return;
@@ -207,7 +229,7 @@ export function AskPage() {
                   <li key={c.id} className={cn("group flex items-center gap-2 px-3 py-2 hover:bg-cream-100", c.id === chatId && "bg-brand-50")}>
                     <button type="button" onClick={() => openChat(c.id)} className="min-w-0 flex-1 text-left cursor-pointer">
                       <p className="truncate text-sm font-medium text-ink-900">{c.title}</p>
-                      <p className="text-[11px] text-ink-500">{new Date(c.updatedAt).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })} · {c.turns.length} messages</p>
+                      <p className="text-[11px] text-ink-500">{new Date(c.updatedAt).toLocaleString("en-IN", { timeZone: TZ, day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })} · {c.turns.length} messages</p>
                     </button>
                     <button type="button" onClick={() => removeChat(c.id)} aria-label="Delete chat" className="rounded-full p-1.5 text-ink-400 opacity-0 hover:bg-white hover:text-red-600 group-hover:opacity-100 cursor-pointer">
                       <Trash2 size={13} />
@@ -329,6 +351,16 @@ export function AskPage() {
             ))}
           </div>
         )}
+        {pending && (
+          <div className="mb-2 rounded-3xl border border-brand-300 bg-white px-4 py-3 shadow-lift">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-brand-600">Sia wants to do this — confirm?</p>
+            <p className="mt-1 text-sm text-ink-900">{pending.what}</p>
+            <div className="mt-3 flex gap-2">
+              <button type="button" onClick={() => { pending.done(true); setPending(null); }} className="rounded-full bg-brand-500 px-4 py-1.5 text-sm font-semibold text-white hover:bg-brand-600 cursor-pointer">Confirm</button>
+              <button type="button" onClick={() => { pending.done(false); setPending(null); }} className="rounded-full bg-cream-100 px-4 py-1.5 text-sm font-medium text-ink-700 hover:bg-cream-200 cursor-pointer">Cancel</button>
+            </div>
+          </div>
+        )}
         {(anyLive || voiceError) && (
           <div className={cn("mb-2 flex items-center gap-3 rounded-3xl px-4 py-3 text-white shadow-lift", voiceError ? "bg-red-600" : "bg-ink-950")}>
             {voiceError ? (
@@ -381,7 +413,10 @@ export function AskPage() {
           {store.integrations.agni.web && !anyLive && (
             <button
               type="button"
-              onClick={() => agniCall.start()}
+              onClick={() => {
+                agniChat.current = chatId;
+                void agniCall.start();
+              }}
               aria-label="Talk to Sia via Agni"
               title="Talk to Sia via Agni (phone-grade voice)"
               className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-ink-900 text-cream-50 transition-colors hover:bg-ink-800 cursor-pointer"

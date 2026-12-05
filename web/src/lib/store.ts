@@ -138,9 +138,14 @@ export function connectSia(): () => void {
     es = new EventSource("/api/stream");
     es.onopen = () => useSia.setState({ online: true });
     es.onmessage = (m) => {
-      const e = JSON.parse(m.data) as { type: "state"; data: Data } | { type: "toast"; toast: Toast };
+      const e = JSON.parse(m.data) as { type: "state"; data: Data } | { type: "toast"; toast: Toast } | { type: "reconnect" };
       if (e.type === "state") useSia.setState({ ...e.data, ready: true });
-      else useSia.setState((s) => ({ toasts: [...s.toasts, e.toast] }));
+      else if (e.type === "toast") useSia.setState((s) => ({ toasts: [...s.toasts, e.toast] }));
+      else if (e.type === "reconnect" && !closed) {
+        // the server started a fresh engine (new code): reattach to it
+        es?.close();
+        setTimeout(open, 300);
+      }
     };
     es.onerror = () => {
       useSia.setState({ online: false }); // EventSource retries on its own

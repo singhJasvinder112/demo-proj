@@ -69,6 +69,13 @@ export async function createWebCall(vars: Record<string, string>, metadata: Reco
   return { sessionId, token, url };
 }
 
+/** Which agent handled a session (to check it is one of ours before reading it back). */
+export async function sessionAgentId(id: string): Promise<string> {
+  const res = await req<{ data?: Obj }>("GET", `/api/v1/calling/call-sessions/${encodeURIComponent(id)}`);
+  const s = (res.data ?? {}) as Obj;
+  return String(pick(s, "agentId", "agent_id") ?? "");
+}
+
 export interface SessionView {
   status: string; // queued | ringing | in_progress | completed | no_answer | failed | …
   durationSec: number;
@@ -110,8 +117,8 @@ export async function getTranscript(id: string): Promise<{ speaker: "sia" | "con
   for (const e of list) {
     const m = (e.message && typeof e.message === "object" ? e.message : e) as Obj;
     const role = String(pick(m, "role", "speaker", "participant") ?? "").toLowerCase();
-    // "live_content" is what was actually spoken (Roman Hinglish); "content" can be a translation/refinement of it
-    const text = String(pick(m, "live_content", "content", "text", "message", "transcript") ?? "").trim();
+    // "content" is Agni's refined transcript (English, per the agent's transcription setting); "live_content" is the raw speech-to-text, which is often in another script
+    const text = String(pick(m, "content", "live_content", "text", "message", "transcript") ?? "").trim();
     if (!text) continue;
     out.push({ speaker: /assistant|agent|bot|ai/.test(role) ? "sia" : "contact", text });
   }

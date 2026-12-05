@@ -11,12 +11,11 @@ import type {
   Activity, Approval, Autonomy, Call, CallStatus, Contact, Effect, Integrations, Job, Meeting, Message,
   Settings, Task, TaskStatus, Thread, Toast, TranscriptLine, AskTurn, AskChat,
 } from "@/lib/types";
-import { at, dayLabel, OWNER, time, uid } from "@/lib/utils";
+import { at, dayLabel, isToday, istParts, istStamp, longDate, OWNER, time, TZ, uid } from "@/lib/utils";
 import { agniConfig, agniReady, routeTo, samePhone, testPhone, toE164, waxReady } from "./config";
 import * as agni from "./agni";
 import * as wax from "./whatsappx";
 import { complete, llmEnabled, llmModel } from "./llm";
-import { retranscribe } from "./transcribe";
 
 export type JobKind = "schedule" | "follow_up" | "reminder";
 
@@ -36,10 +35,11 @@ export interface Data {
   chats: AskChat[]; // Ask Sia chat sessions
   seenWa: string[]; // dedupe of inbound WhatsApp message ids
   inboundSince?: string; // inbound calls before this aren't imported
+  transcriptsV?: number; // version of the one-time transcript refresh
 }
 
-export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId" | "inboundSince"> & { integrations: Integrations };
-export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: Toast };
+export type Snapshot = Omit<Data, "seenWa" | "lastRoutedContactId" | "inboundSince" | "transcriptsV"> & { integrations: Integrations };
+export type Event = { type: "state"; data: Snapshot } | { type: "toast"; toast: Toast } | { type: "reconnect" };
 
 // Vercel's filesystem is read-only except /tmp (and /tmp isn't shared or kept): use a database there for real persistence.
 const DATA_DIR = process.env.SIA_DATA_DIR || (process.env.VERCEL ? "/tmp/sia" : path.join(process.cwd(), "data"));
@@ -96,6 +96,8 @@ function load(): Data {
       ...seed(),
       ...d,
       settings: { ...defaultSettings, ...d.settings, availability: { ...defaultSettings.availability, ...d.settings?.availability } },
+      // seeded demo people must never be dialled for real, even if an old file lacks the flag
+      contacts: d.contacts.map((c) => (c.demo === undefined && seedContacts.some((x) => x.id === c.id) ? { ...c, demo: true } : c)),
       seenWa: d.seenWa ?? [],
       chats: d.chats ?? [legacyAsk(d).length ? { id: uid("chat"), title: chatTitle(legacyAsk(d)), updatedAt: new Date().toISOString(), turns: legacyAsk(d) } : sampleChat()],
       jobs: d.jobs.map((j) => (j.status === "running" ? { ...j, status: "done", steps: j.steps.map((x) => ({ ...x, status: "done" })) } : j)),
@@ -104,7 +106,16 @@ function load(): Data {
       ),
       threads: d.threads.map((t) => ({ ...t, typing: false })),
     };
-  } catch {
+  } catch (e) {
+    // unreadable state: keep the file aside instead of silently overwriting it with demo data
+    if (fs.existsSync(DATA_FILE)) {
+      try {
+        fs.copyFileSync(DATA_FILE, `${DATA_FILE}.broken-${Date.now()}`);
+      } catch {
+        /* best effort */
+      }
+      console.error("[sia] couldn't read saved data, starting from demo data (old file kept as .broken-*)", e instanceof Error ? e.message : e);
+    }
     return seed();
   }
 }
@@ -120,6 +131,8 @@ function createEngine() {
   const listeners = new Set<(e: Event) => void>();
   const wa: { connected: boolean; error?: string } = { connected: false };
   let stopWa: (() => void) | null = null;
+  let disposed = false; // set when a newer engine (new code in dev) takes over: this one must stop acting
+  const timers: ReturnType<typeof setInterval>[] = [];
 
   // ---------- persistence + broadcast ----------
   let saveT: ReturnType<typeof setTimeout> | null = null;
@@ -137,7 +150,8 @@ function createEngine() {
     };
   };
   const snapshot = (): Snapshot => {
-    const { seenWa: _s, lastRoutedContactId: _l, inboundSince: _i, ...rest } = get();
+    const { seenWa: _s, lastRoutedContactId: _l, inboundSince: _i, transcriptsV: _t, ...rest } = get();
+    void _t;
     void _s;
     void _l;
     void _i;
@@ -151,20 +165,23 @@ function createEngine() {
       emit({ type: "state", data: snapshot() });
     }, 80);
   };
+  const saveNow = () => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = DATA_FILE + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(get()));
+      fs.renameSync(tmp, DATA_FILE);
+    } catch (e) {
+      console.error("[sia] could not save state", e);
+    }
+  };
   store.subscribe(() => {
+    if (disposed) return;
     schedulePush();
     if (saveT) clearTimeout(saveT);
-    saveT = setTimeout(() => {
-      try {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-        const tmp = DATA_FILE + ".tmp";
-        fs.writeFileSync(tmp, JSON.stringify(get()));
-        fs.renameSync(tmp, DATA_FILE);
-      } catch (e) {
-        console.error("[sia] could not save state", e);
-      }
-    }, 300);
+    saveT = setTimeout(saveNow, 300);
   });
+
 
   const toast = (t: Omit<Toast, "id">) => emit({ type: "toast", toast: { ...t, id: uid("toast") } });
 
@@ -200,7 +217,7 @@ function createEngine() {
 
   /** Delivers a text to the contact over real WhatsApp (when live). Updates the message's delivery state. */
   const deliver = async (msgId: string, contactId: string, text: string) => {
-    if (!liveWa()) return;
+    if (disposed || !liveWa()) return;
     const c = contact(contactId);
     const r = routeTo(c);
     if (!r.to) {
@@ -240,7 +257,13 @@ function createEngine() {
       } else if (e.type === "meeting_cancel") {
         set((s) => ({ meetings: s.meetings.map((m) => (m.id === e.meetingId ? { ...m, status: "cancelled" } : m)) }));
       } else if (e.type === "meeting_create") {
-        set((s) => ({ meetings: [...s.meetings, { ...e.meeting, id: uid("m") }] }));
+        // a new meeting with someone replaces their earlier upcoming one: one live meeting per person
+        const cid = e.meeting.contactIds[0];
+        const earlier = cid ? get().meetings.filter((m) => m.status !== "cancelled" && m.contactIds.includes(cid) && +new Date(m.end) > Date.now()) : [];
+        set((s) => ({
+          meetings: [...s.meetings.map((m) => (earlier.some((x) => x.id === m.id) ? { ...m, status: "cancelled" as const } : m)), { ...e.meeting, id: uid("m") }],
+        }));
+        if (earlier.length) log({ kind: "meeting", text: `Replaced earlier meeting (${earlier.map((m) => `${fmt(m.start)}`).join(", ")})`, contactId, href: "/meetings" });
         log({ kind: "meeting", text: `Booked “${e.meeting.title}” — ${dayLabel(e.meeting.start)}, ${time(e.meeting.start)}`, contactId, href: "/meetings" });
       } else if (e.type === "task_create") {
         addTask({ title: e.title, contactId: e.contactId ?? contactId, due: e.due, source: "sia", assignee: "me" });
@@ -261,8 +284,7 @@ function createEngine() {
     const hm = (v: string) => v.split(":").map(Number) as [number, number];
     const out: { start: string; end: string }[] = [];
     for (let d = 0; d < 21 && out.length < count; d++) {
-      const day = new Date(at(d, 12));
-      if (!av.days.includes(day.getDay())) continue;
+      if (!av.days.includes(istParts(at(d, 12)).dow)) continue;
       let today = 0;
       for (const w of av.windows) {
         if (today >= perDay || out.length >= count) break;
@@ -286,6 +308,17 @@ function createEngine() {
     return out;
   };
 
+  /** Why a time can't be booked for this contact right now (past, or clashes with someone else's meeting). */
+  const slotProblem = (iso: string, contactId: string, mins = get().settings.availability.meetingMins): string | null => {
+    const t = +new Date(iso);
+    if (isNaN(t)) return "not a valid time";
+    if (t < Date.now() - 5 * 60_000) return "that time has already passed";
+    const clash = get().meetings.find(
+      (m) => m.status !== "cancelled" && !m.contactIds.includes(contactId) && +new Date(m.start) < t + mins * 60_000 && +new Date(m.end) > t,
+    );
+    return clash ? `it clashes with “${clash.title}”` : null;
+  };
+
   const stepJob = (jobId: string, idx: number, status?: Job["status"]) =>
     set((s) => ({
       jobs: s.jobs.map((j) =>
@@ -295,7 +328,8 @@ function createEngine() {
       ),
     }));
   const patchCall = (id: string, p: Partial<Call>) => set((s) => ({ calls: s.calls.map((c) => (c.id === id ? { ...c, ...p } : c)) }));
-  const fmt = (iso: string) => `${dayLabel(iso)}, ${time(iso)}`;
+  // absolute ("Mon, 7 Dec, 3:00 pm"): this text is stored and sent to contacts, so "Tomorrow" would go stale
+  const fmt = (iso: string) => `${new Date(iso).toLocaleDateString("en-IN", { timeZone: TZ, weekday: "short", day: "numeric", month: "short" })}, ${time(iso)}`;
   const pushApproval = (a: Omit<Approval, "id" | "status" | "createdAt">) =>
     set((s) => ({ approvals: [{ ...a, id: uid("a"), status: "pending", createdAt: new Date().toISOString() }, ...s.approvals] }));
 
@@ -328,7 +362,42 @@ function createEngine() {
       log({ kind: "system", text: on ? "You resumed Sia" : "You paused Sia (kill switch)" });
     },
 
-    updateSettings: (p: Partial<Settings>) => set((s) => ({ settings: { ...s.settings, ...p } })),
+    updateSettings: (raw: Partial<Settings>) => {
+      // the browser sends arbitrary JSON: keep only known keys, with sane types and ranges
+      const p: Partial<Settings> = {};
+      const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      const hhmm = (v: unknown) => (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : undefined);
+      const num = (v: unknown, lo: number, hi: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : undefined);
+      if (typeof r.siaActive === "boolean") p.siaActive = r.siaActive;
+      if (typeof r.live === "boolean") p.live = r.live;
+      for (const k of ["quietStart", "quietEnd", "briefingTime", "digestTime"] as const) {
+        const v = hhmm(r[k]);
+        if (v) p[k] = v;
+      }
+      const mc = num(r.maxCallsPerDay, 0, 500);
+      if (mc !== undefined) p.maxCallsPerDay = mc;
+      if (r.defaultAutonomy === "auto" || r.defaultAutonomy === "draft" || r.defaultAutonomy === "never") p.defaultAutonomy = r.defaultAutonomy;
+      if (typeof r.signature === "string") p.signature = r.signature.slice(0, 500);
+      if (r.availability && typeof r.availability === "object") {
+        const a = r.availability as Record<string, unknown>;
+        const cur = get().settings.availability;
+        const days = Array.isArray(a.days) ? [...new Set(a.days.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6))].sort() : cur.days;
+        const windows = Array.isArray(a.windows)
+          ? a.windows
+              .map((w) => ({ start: hhmm((w as { start?: unknown })?.start), end: hhmm((w as { end?: unknown })?.end) }))
+              .filter((w): w is { start: string; end: string } => !!w.start && !!w.end && w.start < w.end)
+              .slice(0, 6)
+          : cur.windows;
+        p.availability = {
+          days,
+          windows,
+          meetingMins: num(a.meetingMins, 15, 480) ?? cur.meetingMins,
+          bufferMins: num(a.bufferMins, 0, 240) ?? cur.bufferMins,
+          minNoticeHours: num(a.minNoticeHours, 0, 720) ?? cur.minNoticeHours,
+        };
+      }
+      set((s) => ({ settings: { ...s.settings, ...p } }));
+    },
 
     setAutonomy: (contactId: string, a: Autonomy) => {
       set((s) => ({ contacts: s.contacts.map((c) => (c.id === contactId ? { ...c, autonomy: a } : c)) }));
@@ -336,7 +405,19 @@ function createEngine() {
       toast({ title: `${contact(contactId).name}: ${label}`, tone: "info" });
     },
 
-    addContact: (c: Pick<Contact, "name" | "phone"> & Partial<Contact>) => {
+    addContact: (input: Pick<Contact, "name" | "phone"> & Partial<Contact>) => {
+      const i = (input && typeof input === "object" ? input : {}) as Partial<Contact>;
+      const text = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+      // only known fields; an id is accepted only in our own format and only if free
+      const c = {
+        ...(typeof i.id === "string" && /^c_[a-z0-9]{3,12}$/i.test(i.id) && !get().contacts.some((x) => x.id === i.id) ? { id: i.id } : {}),
+        name: text(i.name, 80),
+        phone: text(i.phone, 30),
+        company: text(i.company, 80),
+        role: text(i.role, 80),
+        ...(["client", "team", "vendor", "investor", "family", "network", "advisor", "prospect"].includes(String(i.relation)) ? { relation: i.relation } : {}),
+        ...(i.autonomy === "auto" || i.autonomy === "draft" || i.autonomy === "never" ? { autonomy: i.autonomy } : {}),
+      } as Pick<Contact, "name" | "phone"> & Partial<Contact>;
       const phone = toE164(c.phone);
       if (!c.name?.trim() || !phone) {
         toast({ title: "Couldn't add contact", body: "Give a name and a valid phone number (10 digits).", tone: "info" });
@@ -355,7 +436,14 @@ function createEngine() {
       toast({ title: `${nc.name} added`, body: phone, tone: "success" });
     },
 
-    updateContact: (id: string, p: Partial<Contact>) => {
+    updateContact: (id: string, raw: Partial<Contact>) => {
+      const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      const p: Partial<Contact> = {};
+      for (const k of ["name", "company", "role"] as const) if (typeof r[k] === "string" && (k !== "name" || (r[k] as string).trim())) p[k] = (r[k] as string).trim().slice(0, 80);
+      if (r.language === "Hinglish" || r.language === "English" || r.language === "Hindi") p.language = r.language;
+      if (r.autonomy === "auto" || r.autonomy === "draft" || r.autonomy === "never") p.autonomy = r.autonomy;
+      if (typeof r.phone === "string") p.phone = r.phone.slice(0, 30);
+      if (Array.isArray(r.facts)) p.facts = r.facts.filter((x): x is string => typeof x === "string").slice(0, 20).map((x) => x.slice(0, 200));
       const phone = p.phone !== undefined ? toE164(p.phone) : undefined;
       if (p.phone !== undefined && !phone) {
         toast({ title: "Invalid phone number", tone: "info" });
@@ -458,6 +546,31 @@ function createEngine() {
       }
     },
 
+    /** Puts a meeting on the calendar (owner's instruction). Refuses clashes; never silently double-books. */
+    bookMeeting: (contactId: string, start: string, mins: number, location: string, mode: Meeting["mode"], replace: boolean): string => {
+      const c = get().contacts.find((x) => x.id === contactId);
+      if (!c) return "ERROR: contact not found";
+      const s = +new Date(start);
+      if (isNaN(s)) return "ERROR: invalid start time";
+      if (s < Date.now() - 5 * 60_000) return `ERROR: ${fmt(start)} IST is in the past`;
+      const len = Math.min(8 * 60, Math.max(15, Math.round(mins || get().settings.availability.meetingMins))) * 60_000;
+      const end = new Date(s + len).toISOString();
+      const live = get().meetings.filter((m) => m.status !== "cancelled" && +new Date(m.end) > Date.now());
+      const clash = live.filter((m) => !m.contactIds.includes(contactId) && +new Date(m.start) < s + len && +new Date(m.end) > s);
+      if (clash.length) return `CONFLICT: ${clash.map((m) => `"${m.title}" ${fmt(m.start)}–${time(m.end)}`).join("; ")}. Nothing booked. Ask the owner what to do.`;
+      const mine = live.filter((m) => m.contactIds.includes(contactId));
+      if (mine.length && !replace)
+        return `ALREADY SCHEDULED with ${c.name}: ${mine.map((m) => `"${m.title}" ${fmt(m.start)}–${time(m.end)} (${m.status})`).join("; ")}. Nothing booked. If the owner wants to MOVE it, call again with replace_existing=true.`;
+      set((st) => ({
+        meetings: [
+          ...st.meetings.map((m) => (replace && mine.some((x) => x.id === m.id) ? { ...m, status: "cancelled" as const } : m)),
+          { id: uid("m"), title: `Meeting with ${c.name}`, contactIds: [contactId], start: new Date(s).toISOString(), end, location: location || "TBD", mode, status: "confirmed" as const, arrangedBy: "owner" as const },
+        ],
+      }));
+      log({ kind: "meeting", text: `Booked meeting with ${c.name} — ${fmt(new Date(s).toISOString())}${mine.length && replace ? " (replaced the earlier one)" : ""}`, contactId, href: "/meetings" });
+      return `BOOKED: meeting with ${c.name} on ${fmt(new Date(s).toISOString())} to ${time(end)} IST (${mode}, ${location || "place TBD"}).${mine.length && replace ? ` Cancelled the earlier meeting(s): ${mine.map((m) => fmt(m.start)).join(", ")}.` : ""} The contact has NOT been told yet; use send_whatsapp if the owner wants that.`;
+    },
+
     addTask: (t: Partial<Task> & { title: string }) => addTask(t),
     setTaskStatus: (id: string, st: TaskStatus) => {
       set((s) => ({ tasks: s.tasks.map((t) => (t.id === id ? { ...t, status: st } : t)) }));
@@ -474,8 +587,20 @@ function createEngine() {
         toast({ title: "Sia is paused", body: "Resume Sia from the sidebar to run jobs.", tone: "info" });
         return;
       }
-      const c = contact(contactId);
-      if (!c) return;
+      const c = get().contacts.find((x) => x.id === contactId);
+      if (!c || !["schedule", "follow_up", "reminder"].includes(kind)) return;
+      note = typeof note === "string" ? note.slice(0, 200) : undefined;
+      if (get().jobs.some((j) => j.contactId === contactId && j.status !== "done" && j.title.startsWith(kind === "schedule" ? "Fix a meeting" : kind === "follow_up" ? "Follow up" : "Remind"))) {
+        toast({ title: `Already on it`, body: `A ${kind.replace("_", "-")} job for ${c.name} is still running.`, tone: "info" });
+        return;
+      }
+      if (kind !== "reminder") {
+        const today = get().calls.filter((x) => x.direction === "outbound" && isToday(x.startedAt)).length;
+        if (today >= get().settings.maxCallsPerDay) {
+          toast({ title: "Daily call limit reached", body: `${get().settings.maxCallsPerDay} calls today (Settings → limit).`, tone: "info" });
+          return;
+        }
+      }
       const f = first(contactId);
       const stepsByKind: Record<JobKind, string[]> = {
         schedule: ["Understand request", "Check your calendar", `Call ${f}`, "Agree on a slot", "Confirm & send invite"],
@@ -515,7 +640,9 @@ function createEngine() {
           toast({ title: "Call still in progress", tone: "info" });
           return;
         }
-        await finishLiveCall(callId, { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: a, slotB: b, callStep: kind === "schedule" ? 2 : 1 }, st, sv, tr);
+        const cj = { jobId: job?.id ?? "", contactId: c.contactId, kind, slotA: a, slotB: b, callStep: kind === "schedule" ? 2 : 1 };
+        if (c.direction === "inbound") await finishInboundCall(callId, cj, st, sv, tr);
+        else await finishLiveCall(callId, cj, st, sv, tr);
         toast({ title: "Call re-synced from Agni", tone: "success" });
       })().catch((e) => toast({ title: "Re-sync failed", body: String(e?.message ?? e).slice(0, 140), tone: "info" }));
     },
@@ -578,7 +705,17 @@ function createEngine() {
     if (get().settings.live) {
       const ready = agniReady();
       const r = routeTo(c);
-      if (ready.ok && r.to) return liveCall({ jobId, contactId, kind, note, slotA, slotB, callStep, to: r.to, redirected: r.redirected });
+      if (ready.ok && r.to) {
+        // a real call may only offer real free slots (never the invented filler ones)
+        const real = freeSlots(2, 1, false);
+        if (kind === "schedule" && !real.length) {
+          toast({ title: "No free slot to offer", body: "Nothing is free inside your availability in the next 3 weeks. Widen it in Settings.", tone: "info" });
+          stepJob(jobId, 99, "done");
+          return;
+        }
+        const [ra, rb] = [real[0] ?? slotA, real[1] ?? real[0] ?? slotB];
+        return liveCall({ jobId, contactId, kind, note, slotA: ra, slotB: rb, callStep, to: r.to, redirected: r.redirected });
+      }
       toast({ title: "Simulated call (not live)", body: ready.ok ? `Can't call ${c.name}: ${r.reason}` : `Agni: ${ready.reason}`, tone: "info" });
     }
     return simulatedCall({ jobId, contactId, kind, note, slotA, slotB, callStep });
@@ -649,6 +786,7 @@ function createEngine() {
     // 1) follow the call until it ends (max ~12 min)
     while (Date.now() - startedAt < 12 * 60_000) {
       await wait(3000);
+      if (disposed) return; // the new engine resumes this call
       try {
         sv = await agni.getSession(sessionId);
       } catch {
@@ -675,6 +813,7 @@ function createEngine() {
     // 2) wait for transcript + post-call analysis (they land a little after hang-up)
     let transcript: TranscriptLine[] = [];
     for (let i = 0; i < 24; i++) {
+      if (disposed) return;
       try {
         sv = await agni.getSession(sessionId);
         transcript = await agni.getTranscript(sessionId).catch(() => transcript);
@@ -684,6 +823,7 @@ function createEngine() {
       if (status === "no_answer" || (sv?.analysis && Object.keys(sv.analysis).length)) break;
       await wait(5000);
     }
+    if (disposed) return;
     await finish(callId, j, status, sv, transcript);
   }
 
@@ -708,20 +848,8 @@ function createEngine() {
     return t && +new Date(t) > Date.now() + 10 * 60_000 ? t : at(1, 11);
   };
 
-  // Agni's transcript of the caller is rough; swap in a cleaner one made from the recording (best effort).
-  function improveTranscript(callId: string) {
-    const sid = get().calls.find((x) => x.id === callId)?.sessionId;
-    if (!sid || !llmEnabled()) return;
-    setTimeout(() => {
-      retranscribe(sid)
-        .then((tr) => tr && patchCall(callId, { transcript: tr }))
-        .catch((e) => console.error("[sia] re-transcribe failed", e instanceof Error ? e.message : e));
-    }, 3000);
-  }
-
   async function finishLiveCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
     const { jobId, contactId, kind, note, slotA, callStep } = j;
-    improveTranscript(callId);
     const c = contact(contactId);
     const f = first(contactId);
     const hing = isHinglish(contactId);
@@ -760,6 +888,12 @@ function createEngine() {
     });
     stepJob(jobId, callStep + 1);
     if (get().calls.find((x) => x.id === callId)?.actionsApplied) return;
+    if (!noAnswer && !Object.keys(a).length) {
+      // Agni hasn't produced the analysis yet: don't act on nothing. Re-sync later will.
+      stepJob(jobId, 99, "done");
+      toast({ title: `Call with ${c.name} ended`, body: "Agni's analysis isn't ready yet. Press Re-sync on the call in a minute and Sia will act on it.", tone: "info" });
+      return;
+    }
     patchCall(callId, { actionsApplied: true });
 
     if (noAnswer) {
@@ -782,7 +916,9 @@ function createEngine() {
     const confirmText = (iso: string) =>
       hing ? `${f} ji, ${fmt(iso)} confirm hai ✅ Calendar invite bhej diya hai. — Sia (${OWNER.first} ki assistant)` : `Hi ${f}, confirmed for ${fmt(iso)} ✅ Calendar invite on its way. — Sia, ${OWNER.first}'s assistant`;
 
-    if (kind === "schedule" && agreed && outcome !== "needs_owner") {
+    const agreedBad = agreed ? slotProblem(agreed, contactId) : null;
+    const autoOk = get().settings.siaActive && c.autonomy === "auto";
+    if (kind === "schedule" && agreed && outcome !== "needs_owner" && !agreedBad && autoOk) {
       // the person picked one of the slots Sia was allowed to offer → book it
       stepJob(jobId, 4);
       applyEffects([{ type: "meeting_create", meeting: meetingAt(agreed) }], contactId);
@@ -793,23 +929,24 @@ function createEngine() {
       return;
     }
 
-    if (kind === "schedule" && requested) {
-      const base = meetingAt(requested);
+    const reqSlot = requested ?? (agreed && (agreedBad || !autoOk) ? agreed : null);
+    if (kind === "schedule" && reqSlot) {
+      const base = meetingAt(reqSlot);
       pushApproval({
         contactId,
-        title: `Meeting with ${f}: ${dayLabel(requested)} ${time(requested)}?`,
-        question: `On the call, ${f} couldn't do the slots Sia offered and asked for ${fmt(requested)}.${question ? ` ${question}` : ""}`,
+        title: `Meeting with ${f}: ${fmt(reqSlot)}?`,
+        question: `On the call, ${f} ${requested ? `couldn't do the slots Sia offered and asked for ${fmt(reqSlot)}` : `picked ${fmt(reqSlot)}${agreedBad ? `, but ${agreedBad}, so Sia did not book it` : ", and booking waits for your OK"}`}.${question ? ` ${question}` : ""}`,
         context: `Real call · ${c.company || c.phone}`,
         source: "call",
         options: [
-          { id: "ok", label: `Approve ${time(requested)}`, primary: true, reply: confirmText(requested), effects: [{ type: "meeting_create", meeting: base }] },
+          { id: "ok", label: `Approve ${time(reqSlot)}`, primary: true, reply: confirmText(reqSlot), effects: [{ type: "meeting_create", meeting: base }] },
           { id: "orig", label: "Insist on original", reply: hing ? `${f} ji, ${OWNER.first} ${fmt(slotA.start)} hi prefer karenge — ho payega? 🙏` : `Hi ${f}, ${OWNER.first} would prefer ${fmt(slotA.start)} — could that work? 🙏` },
-          { id: "video", label: "Make it a video call", reply: hing ? `${f} ji, ${fmt(requested)} pe video call rakhte hain? Link bhej dungi.` : `Hi ${f}, shall we make ${fmt(requested)} a video call? I'll send a link.`, effects: [{ type: "meeting_create", meeting: { ...base, mode: "video", location: "Google Meet" } }] },
+          { id: "video", label: "Make it a video call", reply: hing ? `${f} ji, ${fmt(reqSlot)} pe video call rakhte hain? Link bhej dungi.` : `Hi ${f}, shall we make ${fmt(reqSlot)} a video call? I'll send a link.`, effects: [{ type: "meeting_create", meeting: { ...base, mode: "video", location: "Google Meet" } }] },
         ],
       });
       stepJob(jobId, 4, "waiting_owner");
-      log({ kind: "approval", text: `Asked you: ${f} wants ${fmt(requested)}`, contactId, href: "/approvals" });
-      toast({ title: "Sia needs your decision", body: `${f} asked for ${fmt(requested)}`, tone: "brand" });
+      log({ kind: "approval", text: `Asked you: ${f} wants ${fmt(reqSlot)}`, contactId, href: "/approvals" });
+      toast({ title: "Sia needs your decision", body: `${f} asked for ${fmt(reqSlot)}`, tone: "brand" });
       return;
     }
 
@@ -913,13 +1050,13 @@ function createEngine() {
       await wait(800);
       stepJob(jobId, 4);
       applyEffects([{ type: "meeting_create", meeting: meetingBase }], contactId);
-      await siaSays(contactId, confirmText);
+      await siaSays(contactId, confirmText, undefined, { simulated: true });
       stepJob(jobId, 99, "done");
       toast({ title: `Meeting booked with ${c.name}`, body: fmt(slotB.start), tone: "success" });
     } else {
       pushApproval({
         contactId,
-        title: `Meeting with ${f}: ${dayLabel(slotB.start)} ${time(slotB.start)}?`,
+        title: `Meeting with ${f}: ${fmt(slotB.start)}?`,
         question: `On the call, ${f} couldn't do ${fmt(slotA.start)} and asked for ${fmt(slotB.start)}. You're free then.`,
         context: `Call · ${c.company}`,
         source: "call",
@@ -1045,7 +1182,7 @@ function createEngine() {
 
   // ======================= inbound calls (Agni "Sia — Inbound" agent) =======================
   const slotText = (iso: string) =>
-    `${new Date(iso).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}, ${time(iso)} (${iso.slice(0, 10)} ${new Date(iso).toTimeString().slice(0, 5)})`;
+    `${new Date(iso).toLocaleDateString("en-IN", { timeZone: TZ, weekday: "long", day: "numeric", month: "long" })}, ${time(iso)} (${istStamp(iso)})`;
 
   const inboundPrompt = () => {
     const slots = freeSlots(10, 2, false);
@@ -1054,7 +1191,7 @@ function createEngine() {
     return `You are Sia, the personal AI secretary of ${OWNER.name}, founder of ${OWNER.company}. You are answering a call to ${OWNER.first}'s line.
 Speak natural Hinglish (or English if the caller speaks English), in short, warm, polite sentences. Use "ji". Always say you are ${OWNER.first} ji's assistant; never pretend to be him.
 
-Today is ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}.
+Today is ${longDate()}, and it is ${time(new Date().toISOString())} IST now.
 
 First ask the caller's name and why they are calling.
 
@@ -1099,7 +1236,7 @@ Rules:
   store.subscribe((st, prev) => {
     if (st.meetings !== prev.meetings || st.settings.availability !== prev.settings.availability || st.settings.live !== prev.settings.live) schedulePromptSync();
   });
-  setInterval(() => void syncInboundPrompt(), 15 * 60_000);
+  timers.push(setInterval(() => void syncInboundPrompt(), 15 * 60_000));
   void syncInboundPrompt();
 
   const following = new Set<string>();
@@ -1122,7 +1259,7 @@ Rules:
       void startInboundCall(x).catch((e) => console.error("[sia] inbound call failed", e));
     }
   };
-  setInterval(() => void pollInbound(), 15_000);
+  timers.push(setInterval(() => void pollInbound(), 15_000));
 
   async function startInboundCall(x: agni.SessionSummary) {
     const caller = toE164(x.callerNumber) ?? x.callerNumber;
@@ -1151,7 +1288,6 @@ Rules:
   }
 
   async function finishInboundCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
-    improveTranscript(callId);
     const a = (sv?.analysis ?? {}) as Record<string, unknown>;
     let cid = j.contactId;
     // learn the caller's name / company
@@ -1214,10 +1350,13 @@ Rules:
       hing ? `${f} ji, ${fmt(iso)} ${OWNER.first} ji ke saath meeting confirm hai ✅ — Sia (${OWNER.first} ki assistant)` : `Hi ${f}, your meeting with ${OWNER.first} is confirmed for ${fmt(iso)} ✅ — Sia, ${OWNER.first}'s assistant`;
     const isFree = (iso: string) => {
       const t = +new Date(iso);
+      if (isNaN(t) || t < Date.now() - 5 * 60_000) return false;
       return !get().meetings.some((m) => m.status !== "cancelled" && +new Date(m.start) < t + len && +new Date(m.end) > t);
     };
 
-    if (outcome === "booked" && agreed && isFree(agreed)) {
+    // the kill switch and a contact set to Draft/Notify mean: ask the owner, never auto-book or auto-message
+    const mayAutoAct = get().settings.siaActive && c.autonomy === "auto";
+    if (outcome === "booked" && agreed && isFree(agreed) && mayAutoAct) {
       applyEffects([{ type: "meeting_create", meeting: meetingAt(agreed) }], cid);
       await siaSays(cid, confirmText(agreed));
       toast({ title: `${c.name} booked a meeting`, body: fmt(agreed), tone: "success" });
@@ -1227,8 +1366,8 @@ Rules:
     if (want) {
       pushApproval({
         contactId: cid,
-        title: `${f} wants to meet ${dayLabel(want)} ${time(want)}`,
-        question: `${c.name} called${purpose ? ` about ${purpose}` : ""} and asked for ${fmt(want)}${isFree(want) ? "" : " (you have something then)"}.`,
+        title: `${f} wants to meet ${fmt(want)}`,
+        question: `${c.name} called${purpose ? ` about ${purpose}` : ""} and asked for ${fmt(want)}${isFree(want) ? "" : " (you have something then, or it has passed)"}.`,
         context: `Inbound call · ${c.phone}`,
         source: "call",
         options: [
@@ -1313,6 +1452,18 @@ Rules:
       }),
   ];
 
+  // one-time: earlier builds stored rough / re-transcribed text; reload every real call's transcript from Agni
+  if ((get().transcriptsV ?? 0) < 2 && agniReady().ok) {
+    void (async () => {
+      for (const c of get().calls.filter((x) => x.live && x.sessionId && (x.status === "completed" || x.status === "no_answer"))) {
+        if (disposed) return;
+        const tr = await agni.getTranscript(c.sessionId!).catch(() => null);
+        if (tr?.length) patchCall(c.id, { transcript: tr });
+      }
+      if (!disposed) set({ transcriptsV: 2 });
+    })();
+  }
+
   // resume following live calls that were in flight when the server restarted
   for (const c of get().calls) {
     if (c.live && c.sessionId && c.status !== "completed" && c.status !== "no_answer") {
@@ -1330,6 +1481,17 @@ Rules:
   }
 
   return {
+    /** Stops this engine (dev hot reload): saves, stops timers/streams, tells browsers to reconnect. */
+    dispose: () => {
+      if (saveT) clearTimeout(saveT);
+      saveNow();
+      disposed = true;
+      timers.forEach(clearInterval);
+      stopWa?.();
+      stopWa = null;
+      emit({ type: "reconnect" });
+      listeners.clear();
+    },
     snapshot,
     subscribe: (l: (e: Event) => void) => {
       listeners.add(l);
@@ -1388,10 +1550,34 @@ function buildScript(kind: JobKind, f: string, hing: boolean, a: string, b: stri
       ];
 }
 
-// one engine per server process (survives dev hot reloads)
+// One engine per server process (survives dev hot reloads). In development, editing a file in
+// src/server or src/lib replaces the engine so new code takes effect without restarting `next dev`.
 type Engine = ReturnType<typeof createEngine>;
-const g = globalThis as unknown as { __siaEngine?: Engine };
+const g = globalThis as unknown as { __siaEngine?: Engine; __siaStamp?: string; __siaChecked?: number };
+const codeStamp = () => {
+  if (process.env.NODE_ENV === "production") return "";
+  try {
+    const dirs = ["src/server", "src/lib"].map((d) => path.join(process.cwd(), d));
+    return dirs.flatMap((d) => fs.readdirSync(d).map((f) => fs.statSync(path.join(d, f)).mtimeMs)).join(",");
+  } catch {
+    return "";
+  }
+};
 export function engine(): Engine {
-  if (!g.__siaEngine) g.__siaEngine = createEngine();
+  const now = Date.now();
+  if (g.__siaEngine && process.env.NODE_ENV !== "production" && now - (g.__siaChecked ?? 0) > 1500) {
+    g.__siaChecked = now;
+    const stamp = codeStamp();
+    if (stamp && g.__siaStamp && stamp !== g.__siaStamp) {
+      console.log("[sia] code changed: restarting Sia's engine");
+      (g.__siaEngine as Partial<Engine>).dispose?.(); // engines from before this code existed have no dispose: restart once
+      g.__siaEngine = undefined;
+    }
+  }
+  if (!g.__siaEngine) {
+    g.__siaEngine = createEngine();
+    g.__siaStamp = codeStamp();
+    g.__siaChecked = now;
+  }
   return g.__siaEngine;
 }

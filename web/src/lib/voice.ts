@@ -9,6 +9,8 @@ export interface VoiceLine {
   text: string;
 }
 
+const WRITES = new Set(["send_whatsapp", "start_job", "add_task", "answer_approval", "book_meeting"]);
+
 type Ev = Record<string, unknown> & { type?: string };
 
 /**
@@ -16,7 +18,7 @@ type Ev = Record<string, unknown> & { type?: string };
  * The server gives a short-lived key that already carries Sia's instructions and
  * tools; tool calls the model makes are relayed to /api/voice/tool.
  */
-export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onAction?: (a: string) => void }) {
+export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onAction?: (a: string) => void; confirm?: (summary: string) => Promise<boolean> }) {
   const [state, setState] = useState<VoiceState>("idle");
   const [error, setError] = useState("");
   const [muted, setMuted] = useState(false);
@@ -30,8 +32,12 @@ export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onActio
     h.current = handlers;
   });
   const order = useRef<string[]>([]);
+  const attempt = useRef(0); // bumps on every start/stop so a stale start can tell it was cancelled
+  const starting = useRef(false);
 
   const stop = useCallback(() => {
+    attempt.current++;
+    starting.current = false;
     dc.current?.close();
     pc.current?.close();
     mic.current?.getTracks().forEach((t) => t.stop());
@@ -53,6 +59,24 @@ export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onActio
     setWorking(item.name ?? "");
     let output = "ERROR: tool failed";
     try {
+      // Anything that sends, calls or changes data needs a tap on screen: a mishearing must never act on its own.
+      if (WRITES.has(item.name ?? "")) {
+        const a = JSON.parse(item.arguments || "{}") as Record<string, unknown>;
+        const what = ({
+          send_whatsapp: `WhatsApp to ${a.contact}: “${a.message}”`,
+          start_job: `${a.kind} for ${a.contact}${a.note ? ` (${a.note})` : ""}`,
+          add_task: `Add task: ${a.title}`,
+          book_meeting: `Calendar: meeting with ${a.contact} at ${a.start} IST${a.replace_existing ? " (replaces the earlier one)" : ""}${a.location ? `, ${a.location}` : ""}`,
+          answer_approval: `Answer a pending decision (${a.option_id ?? a.custom_text ?? ""})`,
+        } as Record<string, string>)[item.name ?? ""] ?? String(item.name);
+        const ok = h.current.confirm ? await h.current.confirm(what) : false;
+        if (!ok) {
+          setWorking("");
+          send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: item.call_id, output: "The owner did NOT confirm this on screen, so nothing was done. Tell him it was not sent/changed and ask what he wants." } });
+          send({ type: "response.create" });
+          return;
+        }
+      }
       const r = await fetch("/api/voice/tool", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -97,15 +121,22 @@ export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onActio
   };
 
   const start = useCallback(async () => {
-    if (pc.current) return;
+    if (pc.current || starting.current) return;
+    starting.current = true;
+    const me = ++attempt.current;
     setError("");
     setState("connecting");
     order.current = [];
     try {
       const media = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (attempt.current !== me) {
+        media.getTracks().forEach((t) => t.stop()); // cancelled while asking for the mic
+        return;
+      }
       mic.current = media;
       const s = await fetch("/api/voice/session", { method: "POST" });
       const sd = (await s.json()) as { key?: string; error?: string };
+      if (attempt.current !== me) return stop();
       if (!s.ok || !sd.key) throw new Error(sd.error ?? "could not start the call");
 
       const conn = new RTCPeerConnection();
@@ -142,7 +173,9 @@ export function useVoiceCall(handlers: { onLine: (l: VoiceLine) => void; onActio
         body: offer.sdp,
       });
       if (!r.ok) throw new Error(`voice connection failed (${r.status})`);
+      if (attempt.current !== me) return stop();
       await conn.setRemoteDescription({ type: "answer", sdp: await r.text() });
+      starting.current = false;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(/Permission|NotAllowed/i.test(msg) ? "Microphone permission is blocked. Allow the mic for this site and try again." : msg);

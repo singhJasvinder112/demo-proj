@@ -106,7 +106,7 @@ export const contacts: Contact[] = [
   },
 ];
 
-const weekday = (iso: string) => new Date(iso).toLocaleDateString("en-IN", { weekday: "long" });
+const weekday = (iso: string) => new Date(iso).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", weekday: "long" });
 
 export function buildDemo() {
   const boardDay = weekday(at(3, 11, 0));

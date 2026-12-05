@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { useSia } from "@/lib/store";
 import type { ActivityKind } from "@/lib/types";
-import { ago, cn, greeting, isToday, OWNER, time } from "@/lib/utils";
+import { ago, cn, greeting, isToday, OWNER, time, TZ } from "@/lib/utils";
 import { ApprovalCard, GiveJob, JobCard } from "@/components/Agent";
 import { Avatar, Badge, Button, Card, CardHeader, Empty, SiaMark, Stat, TextLink } from "@/components/ui";
 
@@ -59,7 +59,7 @@ export function Dashboard() {
           <div>
             <div className="mb-4 inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs text-brand-100 ring-1 ring-white/15">
               <Sun size={13} className="text-brand-300" />
-              {new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}
+              {new Date().toLocaleDateString("en-IN", { timeZone: TZ, weekday: "long", day: "numeric", month: "long" })}
             </div>
             <h1 className="font-display text-3xl leading-tight font-semibold md:text-[40px]">
               {greeting()}, {OWNER.first}.

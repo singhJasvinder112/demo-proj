@@ -4,7 +4,7 @@ import { useState } from "react";
 import { CalendarDays, MapPin, Phone, Sparkles, Users, Video } from "lucide-react";
 import { useSia } from "@/lib/store";
 import type { Meeting } from "@/lib/types";
-import { cn, isSameDay, time, when } from "@/lib/utils";
+import { cn, isSameDay, istParts, startOfDay, time, TZ, when } from "@/lib/utils";
 import { GiveJob } from "@/components/Agent";
 import { Avatar, Badge, Card, CardHeader, PageHeader } from "@/components/ui";
 
@@ -21,13 +21,11 @@ export function MeetingsPage() {
   const [sel, setSel] = useState<Meeting | null>(null);
 
   const days = Array.from({ length: 7 }).map((_, i) => {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    d.setHours(0, 0, 0, 0);
-    return d;
+    return new Date(+startOfDay(new Date()) + i * 86_400_000); // IST midnight, no DST in India
   });
   const now = new Date();
-  const nowTop = (now.getHours() + now.getMinutes() / 60 - START) * ROW;
+  const nowParts = istParts(now);
+  const nowTop = (nowParts.h + nowParts.min / 60 - START) * ROW;
   const upcoming = meetings.filter((m) => new Date(m.end) > now).sort((a, b) => +new Date(a.start) - +new Date(b.start));
   const selected = sel ? meetings.find((m) => m.id === sel.id) ?? null : null;
 
@@ -48,9 +46,9 @@ export function MeetingsPage() {
                 {days.map((d, i) => (
                   <div key={i} className={cn("px-2 py-3 text-center", i === 0 && "bg-brand-50")}>
                     <p className={cn("text-[11px] font-semibold uppercase tracking-wider", i === 0 ? "text-brand-600" : "text-ink-500")}>
-                      {d.toLocaleDateString("en-IN", { weekday: "short" })}
+                      {d.toLocaleDateString("en-IN", { timeZone: TZ, weekday: "short" })}
                     </p>
-                    <p className={cn("font-display text-xl font-semibold", i === 0 ? "text-brand-600" : "text-ink-900")}>{d.getDate()}</p>
+                    <p className={cn("font-display text-xl font-semibold", i === 0 ? "text-brand-600" : "text-ink-900")}>{istParts(d).d}</p>
                   </div>
                 ))}
               </div>
@@ -72,7 +70,8 @@ export function MeetingsPage() {
                       .map((m) => {
                         const s = new Date(m.start);
                         const e = new Date(m.end);
-                        const top = (s.getHours() + s.getMinutes() / 60 - START) * ROW;
+                        const sp = istParts(s);
+                        const top = (sp.h + sp.min / 60 - START) * ROW;
                         const h = Math.max(((+e - +s) / 3600000) * ROW - 3, 22);
                         const Icon = MODE_ICON[m.mode];
                         return (

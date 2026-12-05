@@ -1,8 +1,10 @@
 import { connection } from "next/server";
 import { engine, type Event } from "@/server/engine";
+import { forbidden, sameOrigin } from "@/server/guard";
 
 // Server-Sent Events: the full state on connect, then every change and toast.
 export async function GET(req: Request) {
+  if (!sameOrigin(req)) return forbidden();
   await connection();
   const enc = new TextEncoder();
   let cleanup = () => {};

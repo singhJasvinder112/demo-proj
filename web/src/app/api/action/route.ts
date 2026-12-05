@@ -1,4 +1,5 @@
 import { engine } from "@/server/engine";
+import { forbidden, jsonBody, sameOrigin } from "@/server/guard";
 
 const ALLOWED = new Set([
   "reset", "toggleSia", "updateSettings", "setAutonomy", "addContact", "updateContact", "markRead", "openChat", "deleteContact", "toggleTakeover",
@@ -6,13 +7,12 @@ const ALLOWED = new Set([
 ]);
 
 export async function POST(req: Request) {
-  // local single-user app: only accept same-origin browser calls
-  const origin = req.headers.get("origin");
-  if (origin && new URL(origin).host !== req.headers.get("host")) return Response.json({ error: "forbidden" }, { status: 403 });
-  const { name, args } = (await req.json()) as { name: string; args?: unknown[] };
+  if (!sameOrigin(req)) return forbidden();
+  const body = await jsonBody(req);
+  const name = typeof body?.name === "string" ? body.name : "";
   if (!ALLOWED.has(name)) return Response.json({ error: "unknown action" }, { status: 400 });
   try {
-    engine().dispatch(name, Array.isArray(args) ? args : []);
+    engine().dispatch(name, Array.isArray(body?.args) ? (body.args as unknown[]) : []);
     return Response.json({ ok: true });
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
