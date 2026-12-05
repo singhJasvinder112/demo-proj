@@ -6,6 +6,7 @@ import { ArrowUp, CalendarDays, CheckSquare, MessageCircle, Mic, MicOff, Phone, 
 import { useSia } from "@/lib/store";
 import { localAnswer, type Answer, type Snapshot, type Source } from "@/lib/ask-engine";
 import { OWNER, cn } from "@/lib/utils";
+import { useAgniCall } from "@/lib/agnicall";
 import { useVoiceCall, type VoiceLine, type VoiceState } from "@/lib/voice";
 import { Waveform } from "@/components/LiveCall";
 import { Md, SiaMark } from "@/components/ui";
@@ -61,6 +62,14 @@ export function AskPage() {
     onLine,
     onAction: (a) => setTurns((t) => [...t, { id: crypto.randomUUID(), role: "sia", text: a, voice: true, chip: true }]),
   });
+  const agniCall = useAgniCall({
+    onLine,
+    onEnded: (lines) =>
+      setTurns((t) => [...t, ...lines.map((l) => ({ id: crypto.randomUUID(), role: (l.speaker === "sia" ? "sia" : "user") as "sia" | "user", text: l.text, voice: true }))]),
+  });
+  const av = agniCall.live ? agniCall : voice; // whichever call is running
+  const anyLive = voice.live || agniCall.live;
+  const voiceError = voice.error || agniCall.error;
 
   // chat sessions live on the server: open the latest once, save every change
   const [chatId, setChatId] = useState(() => crypto.randomUUID());
@@ -86,6 +95,7 @@ export function AskPage() {
 
   const newChat = () => {
     if (voice.live) voice.stop();
+    if (agniCall.live) agniCall.stop();
     if (turns.some((t) => t.text.trim())) store.saveChat(chatId, turns.filter((t) => t.text.trim()) as never);
     setChatId(crypto.randomUUID());
     setTurns([]);
@@ -96,6 +106,7 @@ export function AskPage() {
     const c = store.chats.find((x) => x.id === id);
     if (!c) return;
     if (voice.live) voice.stop();
+    if (agniCall.live) agniCall.stop();
     setChatId(c.id);
     setTurns(c.turns as Turn[]);
     setShowHistory(false);
@@ -318,29 +329,29 @@ export function AskPage() {
             ))}
           </div>
         )}
-        {(voice.live || voice.error) && (
-          <div className={cn("mb-2 flex items-center gap-3 rounded-3xl px-4 py-3 text-white shadow-lift", voice.error ? "bg-red-600" : "bg-ink-950")}>
-            {voice.error ? (
-              <p className="flex-1 text-sm">{voice.error}</p>
+        {(anyLive || voiceError) && (
+          <div className={cn("mb-2 flex items-center gap-3 rounded-3xl px-4 py-3 text-white shadow-lift", voiceError ? "bg-red-600" : "bg-ink-950")}>
+            {voiceError ? (
+              <p className="flex-1 text-sm">{voiceError}</p>
             ) : (
               <>
                 <span className="relative grid h-10 w-10 shrink-0 place-items-center rounded-full bg-brand-500">
-                  {voice.state === "speaking" && <span className="absolute inset-0 animate-pulse-ring rounded-full bg-brand-500" />}
+                  {av.state === "speaking" && <span className="absolute inset-0 animate-pulse-ring rounded-full bg-brand-500" />}
                   <Phone size={16} className="relative" />
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold">{voice.working ? "Sia is on it…" : VOICE_LABEL[voice.state]}</p>
-                  <Waveform active={voice.state === "speaking" || voice.state === "listening"} bars={28} className="mt-1 text-brand-400" />
+                  <p className="text-sm font-semibold">{voice.live && voice.working ? "Sia is on it…" : VOICE_LABEL[av.state]}{agniCall.live ? " · Agni" : ""}</p>
+                  <Waveform active={av.state === "speaking" || av.state === "listening"} bars={28} className="mt-1 text-brand-400" />
                 </div>
                 <button
                   type="button"
-                  onClick={voice.toggleMute}
-                  aria-label={voice.muted ? "Unmute microphone" : "Mute microphone"}
-                  className={cn("grid h-10 w-10 place-items-center rounded-full cursor-pointer", voice.muted ? "bg-white text-ink-900" : "bg-white/10 hover:bg-white/20")}
+                  onClick={av.toggleMute}
+                  aria-label={av.muted ? "Unmute microphone" : "Mute microphone"}
+                  className={cn("grid h-10 w-10 place-items-center rounded-full cursor-pointer", av.muted ? "bg-white text-ink-900" : "bg-white/10 hover:bg-white/20")}
                 >
-                  {voice.muted ? <MicOff size={16} /> : <Mic size={16} />}
+                  {av.muted ? <MicOff size={16} /> : <Mic size={16} />}
                 </button>
-                <button type="button" onClick={voice.stop} aria-label="End call" className="grid h-10 w-10 place-items-center rounded-full bg-red-500 hover:bg-red-600 cursor-pointer">
+                <button type="button" onClick={av.stop} aria-label="End call" className="grid h-10 w-10 place-items-center rounded-full bg-red-500 hover:bg-red-600 cursor-pointer">
                   <PhoneOff size={16} />
                 </button>
               </>
@@ -367,7 +378,18 @@ export function AskPage() {
             placeholder="Aaj Rahul se kya baat hui? · Neha ke liye kya pending hai? · Vikram ko reminder bhejo"
             className="max-h-32 min-h-10 flex-1 resize-none bg-transparent py-2.5 text-[14px] outline-none placeholder:text-ink-400"
           />
-          {llm && !voice.live && (
+          {store.integrations.agni.web && !anyLive && (
+            <button
+              type="button"
+              onClick={() => agniCall.start()}
+              aria-label="Talk to Sia via Agni"
+              title="Talk to Sia via Agni (phone-grade voice)"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-ink-900 text-cream-50 transition-colors hover:bg-ink-800 cursor-pointer"
+            >
+              <Phone size={17} />
+            </button>
+          )}
+          {llm && !anyLive && (
             <button
               type="button"
               onClick={() => voice.start()}

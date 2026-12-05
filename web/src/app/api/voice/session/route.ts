@@ -27,7 +27,7 @@ export async function POST(req: Request) {
         tools: realtimeTools(),
         tool_choice: "auto",
         audio: {
-          input: { transcription: { model: "gpt-4o-mini-transcribe" }, turn_detection: { type: "semantic_vad" }, noise_reduction: { type: "near_field" } },
+          input: { transcription: { model: "gpt-4o-transcribe", language: "en", prompt: "The speaker mixes Hindi and English (Hinglish). Always write Hindi words in Roman/Latin letters, never Devanagari or Urdu script. Example: aaj kal ki meetings kaun kaun si hain, Rahul ko WhatsApp bhejo, approve karo." }, turn_detection: { type: "semantic_vad" }, noise_reduction: { type: "near_field" } },
           output: { voice: (process.env.OPENAI_VOICE ?? "").trim() || "marin" },
         },
       },

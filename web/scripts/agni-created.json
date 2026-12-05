@@ -4,5 +4,7 @@
  "tool_id": "01a24077-7f53-76a1-af95-c02cb50b253f",
  "inbound_agent_id": "01a240ac-5e3a-7a92-9a9b-a8c345778fc3",
  "inbound_tool_id": "01a240ac-5f43-788a-88fc-2ad5eef68d75",
- "inbound_dispatch_rule_id": "01a240ac-7169-7da2-99dd-e4ade83397f0"
+ "inbound_dispatch_rule_id": "01a240ac-7169-7da2-99dd-e4ade83397f0",
+ "web_agent_id": "01a24630-7908-709a-af2d-9f599d14b44e",
+ "web_tool_id": "01a24630-7a81-71c1-8637-d572454d83ce"
 }

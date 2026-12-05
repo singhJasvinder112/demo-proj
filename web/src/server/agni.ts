@@ -51,6 +51,24 @@ export async function createCall(to: string, vars: CallVars, metadata: Record<st
   return id;
 }
 
+/** Starts a browser call with Sia's owner-assistant agent. The browser joins the returned LiveKit room. */
+export async function createWebCall(vars: Record<string, string>, metadata: Record<string, string>): Promise<{ sessionId: string; token: string; url: string }> {
+  const c = agniConfig();
+  if (!c.webAgentId) throw new Error("AGNI_WEB_AGENT_ID not set");
+  const res = await req<Record<string, unknown>>("POST", "/api/v1/calling/create-call", {
+    type: "web_call",
+    agent_id: c.webAgentId,
+    metadata,
+    prompt_dynamic_variables: vars,
+  });
+  const d = ((res.data as Record<string, unknown> | undefined) ?? res) as Record<string, unknown>;
+  const sessionId = String(d.session_id ?? d.sessionId ?? "");
+  const token = String(d.access_token ?? d.accessToken ?? "");
+  const url = String(d.url ?? "");
+  if (!sessionId || !token || !url) throw new Error(`Agni web call returned no room: ${JSON.stringify(res).slice(0, 200)}`);
+  return { sessionId, token, url };
+}
+
 export interface SessionView {
   status: string; // queued | ringing | in_progress | completed | no_answer | failed | …
   durationSec: number;
@@ -92,7 +110,8 @@ export async function getTranscript(id: string): Promise<{ speaker: "sia" | "con
   for (const e of list) {
     const m = (e.message && typeof e.message === "object" ? e.message : e) as Obj;
     const role = String(pick(m, "role", "speaker", "participant") ?? "").toLowerCase();
-    const text = String(pick(m, "content", "text", "message", "transcript") ?? "").trim();
+    // "live_content" is what was actually spoken (Roman Hinglish); "content" can be a translation/refinement of it
+    const text = String(pick(m, "live_content", "content", "text", "message", "transcript") ?? "").trim();
     if (!text) continue;
     out.push({ speaker: /assistant|agent|bot|ai/.test(role) ? "sia" : "contact", text });
   }

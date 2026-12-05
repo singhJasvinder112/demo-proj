@@ -178,7 +178,7 @@ export interface Availability {
 }
 
 export interface Integrations {
-  agni: { ready: boolean; reason?: string; from?: string | null; agentId?: string };
+  agni: { ready: boolean; reason?: string; from?: string | null; agentId?: string; web?: boolean };
   whatsapp: { ready: boolean; reason?: string; connected: boolean; error?: string };
   testPhone: { set: boolean; e164: string | null };
   llm: boolean;

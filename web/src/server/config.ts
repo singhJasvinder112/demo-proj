@@ -37,6 +37,7 @@ export function agniConfig() {
     key: env("AGNI_API_KEY"),
     agentId: env("AGNI_AGENT_ID"),
     inboundAgentId: env("AGNI_INBOUND_AGENT_ID"),
+    webAgentId: env("AGNI_WEB_AGENT_ID"),
     from: toE164(env("AGNI_CALLER_E164")),
   };
 }

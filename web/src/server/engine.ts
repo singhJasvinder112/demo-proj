@@ -16,6 +16,7 @@ import { agniConfig, agniReady, routeTo, samePhone, testPhone, toE164, waxReady 
 import * as agni from "./agni";
 import * as wax from "./whatsappx";
 import { complete, llmEnabled, llmModel } from "./llm";
+import { retranscribe } from "./transcribe";
 
 export type JobKind = "schedule" | "follow_up" | "reminder";
 
@@ -128,7 +129,7 @@ function createEngine() {
     const w = waxReady();
     const c = agniConfig();
     return {
-      agni: { ready: a.ok, reason: a.reason, from: c.from, agentId: c.agentId },
+      agni: { ready: a.ok, reason: a.reason, from: c.from, agentId: c.agentId, web: Boolean(c.webAgentId && c.key) },
       whatsapp: { ready: w.ok, reason: w.reason, connected: wa.connected, error: wa.error },
       testPhone: testPhone(),
       llm: llmEnabled(),
@@ -707,8 +708,20 @@ function createEngine() {
     return t && +new Date(t) > Date.now() + 10 * 60_000 ? t : at(1, 11);
   };
 
+  // Agni's transcript of the caller is rough; swap in a cleaner one made from the recording (best effort).
+  function improveTranscript(callId: string) {
+    const sid = get().calls.find((x) => x.id === callId)?.sessionId;
+    if (!sid || !llmEnabled()) return;
+    setTimeout(() => {
+      retranscribe(sid)
+        .then((tr) => tr && patchCall(callId, { transcript: tr }))
+        .catch((e) => console.error("[sia] re-transcribe failed", e instanceof Error ? e.message : e));
+    }, 3000);
+  }
+
   async function finishLiveCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
     const { jobId, contactId, kind, note, slotA, callStep } = j;
+    improveTranscript(callId);
     const c = contact(contactId);
     const f = first(contactId);
     const hing = isHinglish(contactId);
@@ -1138,6 +1151,7 @@ Rules:
   }
 
   async function finishInboundCall(callId: string, j: CallJob, status: CallStatus, sv: agni.SessionView | null, transcript: TranscriptLine[]) {
+    improveTranscript(callId);
     const a = (sv?.analysis ?? {}) as Record<string, unknown>;
     let cid = j.contactId;
     // learn the caller's name / company
